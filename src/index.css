@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Cormorant Garamond', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #FAF9F6;
+    color: #18181B;
+    -webkit-font-smoothing: antialiased;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    cursor: default;
+  }
+
+  /* Prevent text-writing cursor, selection callouts, and caret activation on general UI text */
+  h1, h2, h3, h4, h5, h6, p, span, div, label, li {
+    user-select: none;
+    cursor: default;
+  }
+
+  /* Ensure interactive clickable elements maintain pointer cursor */
+  a, button, [role="button"], input[type="submit"], input[type="button"], label[for] {
+    cursor: pointer;
+  }
+
+  /* Preserve legitimate text editing and input capability for form controls */
+  input, textarea, [contenteditable="true"] {
+    user-select: text;
+    cursor: text;
+    caret-color: auto;
+  }
+
+  h1, h2, .font-serif-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
