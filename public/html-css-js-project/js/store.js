@@ -8,18 +8,18 @@
   var DB_KEY = 'fashionflow_pro_store_v1';
   var CART_KEY = 'fashionflow_cart_items';
 
-  var HERO_IMAGE = './assets/images/hero_fashion_atelier_1791716726410.jpg';
+  var HERO_IMAGE = '../hero_fashion_atelier_1791716726410.jpg';
   var DEFAULT_HERO_IMAGES = [
-    './assets/images/hero_fashion_atelier_1791716726410.jpg',
+    '../hero_fashion_atelier_1791716726410.jpg',
     'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?auto=format&fit=crop&w=1600&q=80',
     'https://images.unsplash.com/photo-1445205170230-053b83016050?auto=format&fit=crop&w=1600&q=80',
     'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=1600&q=80'
   ];
 
-  var IMG_MENS_COAT = './assets/images/product_mens_coat_1791716739580.jpg';
-  var IMG_WOMENS_DRESS = './assets/images/product_womens_dress_1791716750475.jpg';
-  var IMG_TSHIRT = './assets/images/product_tshirt_apparel_1791716763573.jpg';
-  var IMG_ACCESSORIES = './assets/images/product_shoes_accessories_1791716776513.jpg';
+  var IMG_MENS_COAT = '../product_mens_coat_1791716739580.jpg';
+  var IMG_WOMENS_DRESS = '../product_womens_dress_1791716750475.jpg';
+  var IMG_TSHIRT = '../product_tshirt_apparel_1791716763573.jpg';
+  var IMG_ACCESSORIES = '../product_shoes_accessories_1791716776513.jpg';
 
   var BOOTSTRAP_USERNAME = 'jakaria';
   var BOOTSTRAP_PASSWORD = 'jakatia0177';
@@ -37,7 +37,10 @@
   function normalizeImagePath(url) {
     if (!url || typeof url !== 'string') return HERO_IMAGE;
     if (url.indexOf('/src/assets/images/') === 0) {
-      return '.' + url.slice('/src'.length);
+      return '../' + url.slice('/src/assets/images/'.length);
+    }
+    if (url.indexOf('./assets/images/') === 0) {
+      return '../' + url.slice('./assets/images/'.length);
     }
     return url;
   }

@@ -224,7 +224,7 @@
     var heroImages = (settings.heroImages && settings.heroImages.length > 0)
       ? settings.heroImages.filter(Boolean)
       : [settings.heroImage];
-    if (heroImages.length === 0) heroImages = ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+    if (heroImages.length === 0) heroImages = ['../hero_fashion_atelier_1791716726410.jpg'];
 
     var extendedSlides = heroImages.length > 1
       ? [heroImages[heroImages.length - 1]].concat(heroImages, [heroImages[0]])
@@ -358,7 +358,7 @@
           : '<div class="product-grid">' +
               displayedProducts.map(function (prod) {
                 var sel = getCardSelection(prod);
-                var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+                var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['../hero_fashion_atelier_1791716726410.jpg'];
                 var activeImg = imgs[sel.imageIdx % imgs.length];
                 var discount = (prod.originalPrice && prod.originalPrice > prod.price)
                   ? Math.round(((prod.originalPrice - prod.price) / prod.originalPrice) * 100)
@@ -1048,7 +1048,7 @@
       var dm = state.detailModal;
       var prod = products.find(function (p) { return p.id === dm.productId; });
       if (prod) {
-        var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+        var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['../hero_fashion_atelier_1791716726410.jpg'];
         var oos = prod.stock <= 0;
         var discount = (prod.originalPrice && prod.originalPrice > prod.price)
           ? Math.round(((prod.originalPrice - prod.price) / prod.originalPrice) * 100)
@@ -1380,7 +1380,7 @@
         originalPrice: null,
         stock: 15,
         sizes: ['S', 'M', 'L', 'XL'],
-        images: ['./assets/images/product_mens_coat_1791716739580.jpg'],
+        images: ['../product_mens_coat_1791716739580.jpg'],
         categoryIds: firstCat ? [firstCat.id] : [],
         description: ''
       };
@@ -1551,7 +1551,7 @@
         price: Number(document.getElementById('ep-price').value),
         originalPrice: document.getElementById('ep-orig').value ? Number(document.getElementById('ep-orig').value) : null,
         sizes: document.getElementById('ep-sizes').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-        images: [document.getElementById('ep-img').value.trim() || './assets/images/hero_fashion_atelier_1791716726410.jpg'],
+        images: [document.getElementById('ep-img').value.trim() || '../hero_fashion_atelier_1791716726410.jpg'],
         description: document.getElementById('ep-desc').value,
         categoryIds: [document.getElementById('ep-cat').value]
       });

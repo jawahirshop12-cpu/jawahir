@@ -1617,18 +1617,18 @@ button:disabled {
   var DB_KEY = 'fashionflow_pro_store_v1';
   var CART_KEY = 'fashionflow_cart_items';
 
-  var HERO_IMAGE = './assets/images/hero_fashion_atelier_1791716726410.jpg';
+  var HERO_IMAGE = '../hero_fashion_atelier_1791716726410.jpg';
   var DEFAULT_HERO_IMAGES = [
-    './assets/images/hero_fashion_atelier_1791716726410.jpg',
+    '../hero_fashion_atelier_1791716726410.jpg',
     'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?auto=format&fit=crop&w=1600&q=80',
     'https://images.unsplash.com/photo-1445205170230-053b83016050?auto=format&fit=crop&w=1600&q=80',
     'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=1600&q=80'
   ];
 
-  var IMG_MENS_COAT = './assets/images/product_mens_coat_1791716739580.jpg';
-  var IMG_WOMENS_DRESS = './assets/images/product_womens_dress_1791716750475.jpg';
-  var IMG_TSHIRT = './assets/images/product_tshirt_apparel_1791716763573.jpg';
-  var IMG_ACCESSORIES = './assets/images/product_shoes_accessories_1791716776513.jpg';
+  var IMG_MENS_COAT = '../product_mens_coat_1791716739580.jpg';
+  var IMG_WOMENS_DRESS = '../product_womens_dress_1791716750475.jpg';
+  var IMG_TSHIRT = '../product_tshirt_apparel_1791716763573.jpg';
+  var IMG_ACCESSORIES = '../product_shoes_accessories_1791716776513.jpg';
 
   var BOOTSTRAP_USERNAME = 'jakaria';
   var BOOTSTRAP_PASSWORD = 'jakatia0177';
@@ -1646,7 +1646,10 @@ button:disabled {
   function normalizeImagePath(url) {
     if (!url || typeof url !== 'string') return HERO_IMAGE;
     if (url.indexOf('/src/assets/images/') === 0) {
-      return '.' + url.slice('/src'.length);
+      return '../' + url.slice('/src/assets/images/'.length);
+    }
+    if (url.indexOf('./assets/images/') === 0) {
+      return '../' + url.slice('./assets/images/'.length);
     }
     return url;
   }
@@ -2859,7 +2862,7 @@ button:disabled {
     var heroImages = (settings.heroImages && settings.heroImages.length > 0)
       ? settings.heroImages.filter(Boolean)
       : [settings.heroImage];
-    if (heroImages.length === 0) heroImages = ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+    if (heroImages.length === 0) heroImages = ['../hero_fashion_atelier_1791716726410.jpg'];
 
     var extendedSlides = heroImages.length > 1
       ? [heroImages[heroImages.length - 1]].concat(heroImages, [heroImages[0]])
@@ -2993,7 +2996,7 @@ button:disabled {
           : '<div class="product-grid">' +
               displayedProducts.map(function (prod) {
                 var sel = getCardSelection(prod);
-                var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+                var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['../hero_fashion_atelier_1791716726410.jpg'];
                 var activeImg = imgs[sel.imageIdx % imgs.length];
                 var discount = (prod.originalPrice && prod.originalPrice > prod.price)
                   ? Math.round(((prod.originalPrice - prod.price) / prod.originalPrice) * 100)
@@ -3683,7 +3686,7 @@ button:disabled {
       var dm = state.detailModal;
       var prod = products.find(function (p) { return p.id === dm.productId; });
       if (prod) {
-        var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['./assets/images/hero_fashion_atelier_1791716726410.jpg'];
+        var imgs = (prod.images && prod.images.length > 0) ? prod.images : ['../hero_fashion_atelier_1791716726410.jpg'];
         var oos = prod.stock <= 0;
         var discount = (prod.originalPrice && prod.originalPrice > prod.price)
           ? Math.round(((prod.originalPrice - prod.price) / prod.originalPrice) * 100)
@@ -4015,7 +4018,7 @@ button:disabled {
         originalPrice: null,
         stock: 15,
         sizes: ['S', 'M', 'L', 'XL'],
-        images: ['./assets/images/product_mens_coat_1791716739580.jpg'],
+        images: ['../product_mens_coat_1791716739580.jpg'],
         categoryIds: firstCat ? [firstCat.id] : [],
         description: ''
       };
@@ -4186,7 +4189,7 @@ button:disabled {
         price: Number(document.getElementById('ep-price').value),
         originalPrice: document.getElementById('ep-orig').value ? Number(document.getElementById('ep-orig').value) : null,
         sizes: document.getElementById('ep-sizes').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-        images: [document.getElementById('ep-img').value.trim() || './assets/images/hero_fashion_atelier_1791716726410.jpg'],
+        images: [document.getElementById('ep-img').value.trim() || '../hero_fashion_atelier_1791716726410.jpg'],
         description: document.getElementById('ep-desc').value,
         categoryIds: [document.getElementById('ep-cat').value]
       });
