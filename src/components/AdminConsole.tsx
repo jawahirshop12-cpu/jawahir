@@ -41,9 +41,13 @@ import type {
   WebsiteSettings,
   AdminStatistics,
 } from '../types';
-import { StoreService, DEFAULT_HERO_IMAGES } from '../services/storeService';
+import {
+  StoreService,
+  DEFAULT_HERO_IMAGES,
+  type AdminStatusResponse,
+} from '../services/storeService';
 import { ResilientImage } from './ResilientImage';
-import { isSupabaseConfigured, testSupabaseConnection } from '../lib/supabase';
+import { testSupabaseConnection } from '../lib/supabase';
 
 interface AdminConsoleProps {
   onExitAdmin: () => void;
@@ -65,15 +69,21 @@ interface AdminUser {
   mustChangePassword: boolean;
 }
 
-const SESSION_TOKEN_KEY = 'fashionflow_admin_session_token';
-
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
   onExitAdmin,
   onStoreUpdated,
 }) => {
-  // Require ID and password prompt every time admin is entered
+  // Session token kept in React memory only
   const [token, setToken] = useState<string | null>(null);
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
+  const [adminStatus, setAdminStatus] = useState<AdminStatusResponse | null>(null);
+
+  // First-Run Setup Form (shown only when no admin user exists & ADMIN_BOOTSTRAP_PASSWORD is unset)
+  const [setupUsername, setSetupUsername] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [isSettingUp, setIsSettingUp] = useState(false);
 
   // Login Form
   const [loginUsername, setLoginUsername] = useState('');
@@ -90,6 +100,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [statistics, setStatistics] = useState<AdminStatistics | null>(null);
+  const [storageMode, setStorageMode] = useState<'supabase' | 'memory'>('memory');
 
   // Supabase Integration & Migration state
   const [supabaseTesting, setSupabaseTesting] = useState(false);
@@ -98,6 +109,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     latencyMs: number;
     message: string;
     hasTables: boolean;
+    storageMode?: 'supabase' | 'memory';
   } | null>(null);
   const [copiedMigrationSql, setCopiedMigrationSql] = useState(false);
   const [copiedEnvTemplate, setCopiedEnvTemplate] = useState(false);
@@ -155,35 +167,96 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     message: string;
   } | null>(null);
 
-  const showNotification = (type: 'success' | 'error', message: string) => {
+  const showNotification = useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
-    setTimeout(() => setToast(null), 4000);
-  };
-
-  const reloadDashboardData = useCallback(() => {
-    const data = StoreService.adminGetDashboard();
-    setSettings(data.settings);
-    setCategories(data.categories);
-    setProducts(data.products);
-    setOrders(data.orders);
-    setStatistics(data.statistics);
+    setTimeout(() => setToast(null), 4500);
   }, []);
 
-  // Verify session on mount
+  const refreshAdminStatus = useCallback(async () => {
+    try {
+      const status = await StoreService.adminGetStatus();
+      setAdminStatus(status);
+      setStorageMode(status.storageMode);
+    } catch {
+      // ignore if backend unavailable
+    }
+  }, []);
+
   useEffect(() => {
-    if (token) {
-      const sess = StoreService.verifyAdminSession(token);
+    refreshAdminStatus();
+  }, [refreshAdminStatus]);
+
+  const reloadDashboardData = useCallback(async () => {
+    try {
+      const data = await StoreService.adminGetDashboardAsync();
+      setSettings(data.settings);
+      setCategories(data.categories);
+      setProducts(data.products);
+      setOrders(data.orders);
+      setStatistics(data.statistics);
+      setStorageMode(data.storageMode);
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to load dashboard data from server.');
+    }
+  }, [showNotification]);
+
+  // Verify session when token changes
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    StoreService.verifyAdminSessionAsync(token).then((sess) => {
+      if (!active) return;
       if (sess.valid && sess.user) {
         setAdminUser(sess.user);
         reloadDashboardData();
       } else {
+        StoreService.adminLogout();
         setToken(null);
         setAdminUser(null);
       }
-    }
+    });
+    return () => {
+      active = false;
+    };
   }, [token, reloadDashboardData]);
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleInitialSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSetupError(null);
+    const cleanUser = setupUsername.trim();
+    const cleanPass = setupPassword.trim();
+
+    if (cleanUser.length < 3) {
+      setSetupError('Administrator ID must be at least 3 characters.');
+      return;
+    }
+    if (cleanPass.length < 8) {
+      setSetupError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (cleanPass !== setupConfirmPassword.trim()) {
+      setSetupError('Passwords do not match.');
+      return;
+    }
+
+    setIsSettingUp(true);
+    try {
+      const res = await StoreService.adminSetup(cleanUser, cleanPass);
+      if (!res.success || !res.token || !res.user) {
+        setSetupError(res.error || 'Failed to initialize administrator account.');
+        return;
+      }
+      setToken(res.token);
+      setAdminUser(res.user);
+      setSetupPassword('');
+      setSetupConfirmPassword('');
+      await refreshAdminStatus();
+    } finally {
+      setIsSettingUp(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     setIsLoggingIn(true);
@@ -197,33 +270,28 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       return;
     }
 
-    const res = StoreService.adminLogin(cleanUser, cleanPass);
-    if (!res.success || !res.token || !res.user) {
-      setLoginError(res.error || 'Invalid administrator credentials. Please check your ID and Password.');
-      setIsLoggingIn(false);
-      return;
-    }
-
     try {
-      sessionStorage.removeItem(SESSION_TOKEN_KEY);
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-    } catch {}
+      const res = await StoreService.adminLoginAsync(cleanUser, cleanPass);
+      if (res.needsSetup) {
+        await refreshAdminStatus();
+      }
+      if (!res.success || !res.token || !res.user) {
+        setLoginError(
+          res.error || 'Invalid administrator credentials. Please check your ID and Password.'
+        );
+        return;
+      }
 
-    setToken(res.token);
-    setAdminUser(res.user);
-    setLoginPassword('');
-    setIsLoggingIn(false);
-    reloadDashboardData();
+      setToken(res.token);
+      setAdminUser(res.user);
+      setLoginPassword('');
+    } finally {
+      setIsLoggingIn(false);
+    }
   };
 
   const handleLogout = () => {
     StoreService.adminLogout();
-    try {
-      sessionStorage.removeItem(SESSION_TOKEN_KEY);
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-      sessionStorage.removeItem('fashionflow_admin_session');
-      localStorage.removeItem('fashionflow_admin_session');
-    } catch {}
     setToken(null);
     setAdminUser(null);
   };
@@ -233,12 +301,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     onExitAdmin();
   };
 
-  // Upload helper
-  const handleFileUpload = (
+  // Upload helper -> streams to /api/admin/upload (Supabase Storage when configured)
+  const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
-    onUploaded: (url: string) => void
+    onUploaded: (url: string) => void,
+    folder = 'uploads'
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'];
@@ -251,14 +321,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onUploaded(reader.result);
-        showNotification('success', 'Image uploaded successfully.');
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const res = await StoreService.adminUploadImageAsync(file, folder);
+      onUploaded(res.url);
+      showNotification(
+        'success',
+        res.storage === 'supabase-storage'
+          ? 'Image uploaded to Supabase Cloud Storage.'
+          : 'Image uploaded successfully.'
+      );
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Image upload failed.');
+    }
   };
 
   // Password Change
@@ -268,7 +342,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [newUsername, setNewUsername] = useState('');
   const [passwordFormError, setPasswordFormError] = useState<string | null>(null);
 
-  const handleChangePassword = (e: React.FormEvent) => {
+  const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordFormError(null);
     if (newPassword.length < 8) {
@@ -280,7 +354,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       return;
     }
 
-    const res = StoreService.adminChangePassword(
+    const res = await StoreService.adminChangePasswordAsync(
       currentPassword,
       newPassword,
       newUsername.trim() || undefined
@@ -290,6 +364,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       return;
     }
 
+    if (res.token) {
+      setToken(res.token);
+    }
     setAdminUser((prev) =>
       prev
         ? {
@@ -351,7 +428,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     });
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingProduct) return;
     if (!editingProduct.name?.trim()) {
@@ -364,33 +441,45 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    StoreService.adminSaveProduct({
-      ...editingProduct,
-      sizes: parsedSizes.length > 0 ? parsedSizes : ['Standard'],
-    });
+    try {
+      await StoreService.adminSaveProductAsync({
+        ...editingProduct,
+        sizes: parsedSizes.length > 0 ? parsedSizes : ['Standard'],
+      });
 
-    reloadDashboardData();
-    onStoreUpdated();
-    setEditingProduct(null);
-    showNotification('success', 'Product saved successfully.');
+      await reloadDashboardData();
+      onStoreUpdated();
+      setEditingProduct(null);
+      showNotification('success', 'Product saved to shared database.');
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to save product.');
+    }
   };
 
-  const handleTogglePublish = (prod: Product) => {
-    StoreService.adminSaveProduct({
-      ...prod,
-      published: !prod.published,
-    });
-    reloadDashboardData();
-    onStoreUpdated();
+  const handleTogglePublish = async (prod: Product) => {
+    try {
+      await StoreService.adminSaveProductAsync({
+        ...prod,
+        published: !prod.published,
+      });
+      await reloadDashboardData();
+      onStoreUpdated();
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to update product visibility.');
+    }
   };
 
-  const handleConfirmDeleteProduct = () => {
+  const handleConfirmDeleteProduct = async () => {
     if (!productDeleteTarget) return;
-    StoreService.adminDeleteProduct(productDeleteTarget.id);
-    reloadDashboardData();
-    onStoreUpdated();
-    setProductDeleteTarget(null);
-    showNotification('success', 'Product deleted permanently.');
+    try {
+      await StoreService.adminDeleteProductAsync(productDeleteTarget.id);
+      await reloadDashboardData();
+      onStoreUpdated();
+      setProductDeleteTarget(null);
+      showNotification('success', 'Product deleted permanently.');
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to delete product.');
+    }
   };
 
   // Category CRUD & Reorder
@@ -419,60 +508,67 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     setEditingCategory({ ...cat });
   };
 
-  const handleSaveCategory = (e: React.FormEvent) => {
+  const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCategory || !editingCategory.name?.trim()) {
       showNotification('error', 'Category name is required.');
       return;
     }
 
-    const saved = StoreService.adminSaveCategory(editingCategory);
+    try {
+      const saved = await StoreService.adminSaveCategoryAsync(editingCategory);
 
-    // Sync product category assignments
-    for (const prod of products) {
-      const shouldHave = assignedProductIdsForCategory.includes(prod.id);
-      const has = prod.categoryIds.includes(saved.id);
-      if (shouldHave !== has) {
-        const nextIds = shouldHave
-          ? [...prod.categoryIds, saved.id]
-          : prod.categoryIds.filter((id) => id !== saved.id);
-        StoreService.adminSaveProduct({ ...prod, categoryIds: nextIds });
+      // Sync product category assignments
+      for (const prod of products) {
+        const shouldHave = assignedProductIdsForCategory.includes(prod.id);
+        const has = prod.categoryIds.includes(saved.id);
+        if (shouldHave !== has) {
+          const nextIds = shouldHave
+            ? [...prod.categoryIds, saved.id]
+            : prod.categoryIds.filter((id) => id !== saved.id);
+          await StoreService.adminSaveProductAsync({ ...prod, categoryIds: nextIds });
+        }
       }
-    }
 
-    reloadDashboardData();
-    onStoreUpdated();
-    setEditingCategory(null);
-    showNotification('success', 'Category saved successfully.');
+      await reloadDashboardData();
+      onStoreUpdated();
+      setEditingCategory(null);
+      showNotification('success', 'Category saved successfully.');
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to save category.');
+    }
   };
 
-  const handleMoveCategory = (index: number, direction: -1 | 1) => {
+  const handleMoveCategory = async (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
     if (targetIdx < 0 || targetIdx >= categories.length) return;
     const reordered = [...categories];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(targetIdx, 0, moved);
 
-    StoreService.adminReorderCategories(reordered.map((c) => c.id));
-    reloadDashboardData();
-    onStoreUpdated();
+    try {
+      await StoreService.adminReorderCategoriesAsync(reordered.map((c) => c.id));
+      await reloadDashboardData();
+      onStoreUpdated();
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to reorder categories.');
+    }
   };
 
-  const handleDeleteCategory = () => {
+  const handleDeleteCategory = async () => {
     if (!categoryDeleteTarget) return;
-    const res = StoreService.adminDeleteCategory(
-      categoryDeleteTarget.id,
-      reassignTargetCategoryId,
-      reassignTargetCategoryId === 'none'
-    );
-    if (!res.success) {
-      showNotification('error', res.error || 'Failed to delete category.');
-      return;
+    try {
+      await StoreService.adminDeleteCategoryAsync(
+        categoryDeleteTarget.id,
+        reassignTargetCategoryId
+      );
+      await reloadDashboardData();
+      onStoreUpdated();
+      setCategoryDeleteTarget(null);
+      showNotification('success', 'Category removed safely.');
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to delete category.');
     }
-    reloadDashboardData();
-    onStoreUpdated();
-    setCategoryDeleteTarget(null);
-    showNotification('success', 'Category removed safely.');
   };
 
   // Order Management
@@ -482,37 +578,57 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [statusUpdateNote, setStatusUpdateNote] = useState('');
 
-  const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
-    const res = StoreService.adminUpdateOrderStatus(orderId, status, statusUpdateNote);
+  const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
+    const res = await StoreService.adminUpdateOrderStatusAsync(
+      orderId,
+      status,
+      statusUpdateNote
+    );
     if (res.success && res.order) {
       setSelectedOrder(res.order);
       setStatusUpdateNote('');
-      reloadDashboardData();
+      await reloadDashboardData();
       onStoreUpdated();
-      showNotification('success', `Order ${res.order.orderNumber} status updated to ${status}.`);
+      showNotification(
+        'success',
+        `Order ${res.order.orderNumber} status updated to ${status}.`
+      );
     } else {
       showNotification('error', res.error || 'Failed to update order status.');
     }
   };
 
-  const handleClearDemoOrders = () => {
-    StoreService.adminClearDemoOrders();
-    reloadDashboardData();
-    showNotification('success', 'Demo orders cleared.');
+  const handleClearDemoOrders = async () => {
+    try {
+      await StoreService.adminClearDemoOrdersAsync();
+      await reloadDashboardData();
+      showNotification('success', 'Demo orders cleared.');
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to clear demo orders.');
+    }
   };
 
   // Settings Save
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    StoreService.adminSaveSettings(settings);
-    reloadDashboardData();
-    onStoreUpdated();
-    showNotification('success', 'Website settings saved.');
+    try {
+      const res = await StoreService.adminSaveSettingsAsync(settings);
+      await reloadDashboardData();
+      onStoreUpdated();
+      showNotification(
+        'success',
+        res.warning || 'Website settings saved to shared database.'
+      );
+    } catch (err: any) {
+      showNotification('error', err?.message || 'Failed to save website settings.');
+    }
   };
 
-  // RENDER: LOGIN SCREEN
+  // RENDER: LOGIN OR FIRST-RUN SETUP SCREEN
   if (!token || !adminUser) {
+    const showInitialSetup = Boolean(adminStatus?.needsSetup);
+
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center px-4 py-12">
         <div className="w-full max-w-md bg-slate-900 border border-slate-800 p-8 space-y-6 shadow-2xl">
@@ -523,7 +639,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               </div>
               <div>
                 <h1 className="text-lg font-semibold text-white">
-                  Administrator Sign In
+                  {showInitialSetup ? 'Initial Administrator Setup' : 'Administrator Sign In'}
                 </h1>
                 <p className="text-xs text-slate-400">
                   FashionFlow Pro Management Portal
@@ -539,74 +655,160 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </button>
           </div>
 
+          {showInitialSetup ? (
+            <>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                No administrator account exists yet. Create your Administrator ID and a strong password (8+ characters) to secure this store.
+              </p>
 
-          {loginError && (
-            <div
-              role="alert"
-              className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
-            >
-              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-              <span>{loginError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label
-                htmlFor="admin-username-input"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                Administrator ID / Username
-              </label>
-              <input
-                id="admin-username-input"
-                type="text"
-                required
-                autoComplete="username"
-                value={loginUsername}
-                onChange={(e) => setLoginUsername(e.target.value)}
-                placeholder="Enter Administrator ID"
-                className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="admin-password-input"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  id="admin-password-input"
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  autoComplete="current-password"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((p) => !p)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+              {setupError && (
+                <div
+                  role="alert"
+                  className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
                 >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{setupError}</span>
+                </div>
+              )}
 
-            <button
-              type="submit"
-              disabled={isLoggingIn}
-              className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
-            >
-              {isLoggingIn ? 'Verifying Credentials...' : 'Sign In to Management Console'}
-            </button>
-          </form>
+              <form onSubmit={handleInitialSetup} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="admin-setup-username"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Administrator ID / Username
+                  </label>
+                  <input
+                    id="admin-setup-username"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={setupUsername}
+                    onChange={(e) => setSetupUsername(e.target.value)}
+                    placeholder="Choose Administrator ID"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-setup-password"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Password (8+ characters)
+                  </label>
+                  <input
+                    id="admin-setup-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    value={setupPassword}
+                    onChange={(e) => setSetupPassword(e.target.value)}
+                    placeholder="Create strong password"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-setup-confirm"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Confirm Password
+                  </label>
+                  <input
+                    id="admin-setup-confirm"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    value={setupConfirmPassword}
+                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                    placeholder="Repeat password"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSettingUp}
+                  className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
+                >
+                  {isSettingUp ? 'Creating Administrator...' : 'Create Administrator & Enter Console'}
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              {loginError && (
+                <div
+                  role="alert"
+                  className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{loginError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="admin-username-input"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Administrator ID / Username
+                  </label>
+                  <input
+                    id="admin-username-input"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Enter Administrator ID"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-password-input"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="admin-password-input"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((p) => !p)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoggingIn}
+                  className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
+                >
+                  {isLoggingIn ? 'Verifying Credentials...' : 'Sign In to Management Console'}
+                </button>
+              </form>
+            </>
+          )}
 
           <div className="pt-2 border-t border-slate-800 flex items-center justify-center text-center text-[11px] text-slate-400">
             <span
@@ -2153,7 +2355,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             <input
                               type="text"
                               value={imgUrl}
-                              placeholder="Image URL (e.g. /src/assets/images/... or https://...)"
+                              placeholder="Image URL (e.g. /hero_fashion_atelier_1791716726410.jpg or https://...)"
                               onChange={(e) => {
                                 const next = [...allSlides];
                                 next[index] = e.target.value;
@@ -2685,13 +2887,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <div className="flex items-center gap-2.5">
                     <span
                       className={`px-3 py-1 text-xs font-semibold rounded-full flex items-center gap-1.5 ${
-                        isSupabaseConfigured()
+                        storageMode === 'supabase'
                           ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
                           : 'bg-amber-100 text-amber-800 border border-amber-300'
                       }`}
                     >
-                      <span className={`w-2 h-2 rounded-full ${isSupabaseConfigured() ? 'bg-emerald-600' : 'bg-amber-500'}`} />
-                      <span>{isSupabaseConfigured() ? 'Supabase Configured' : 'Local Mode (Supabase Ready)'}</span>
+                      <span className={`w-2 h-2 rounded-full ${storageMode === 'supabase' ? 'bg-emerald-600' : 'bg-amber-500'}`} />
+                      <span>
+                        {storageMode === 'supabase'
+                          ? 'Shared Supabase Active'
+                          : 'Server Preview Mode (Add Secrets)'}
+                      </span>
                     </span>
 
                     <button
@@ -2702,6 +2908,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         setSupabaseTestResult(null);
                         const res = await testSupabaseConnection();
                         setSupabaseTestResult(res);
+                        if (res.storageMode) setStorageMode(res.storageMode);
                         setSupabaseTesting(false);
                       }}
                       className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -2725,16 +2932,24 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <div
                     role="alert"
                     className={`p-4 border text-xs flex items-start gap-3 ${
-                      supabaseTestResult.connected
+                      supabaseTestResult.connected && supabaseTestResult.hasTables
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                         : 'bg-amber-50 border-amber-200 text-amber-900'
                     }`}
                   >
-                    <CheckCircle2 className={`w-4 h-4 shrink-0 mt-0.5 ${supabaseTestResult.connected ? 'text-emerald-700' : 'text-amber-700'}`} />
+                    <CheckCircle2
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        supabaseTestResult.connected && supabaseTestResult.hasTables
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    />
                     <div className="space-y-1">
                       <p className="font-semibold">{supabaseTestResult.message}</p>
                       {supabaseTestResult.latencyMs > 0 && (
-                        <p className="text-[11px] opacity-80">Round-trip response time: {supabaseTestResult.latencyMs}ms</p>
+                        <p className="text-[11px] opacity-80">
+                          Round-trip response time: {supabaseTestResult.latencyMs}ms
+                        </p>
                       )}
                     </div>
                   </div>
@@ -2751,9 +2966,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 2</span>
-                    <h3 className="text-xs font-bold text-slate-900">Run Migration</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Run Migration 003</h3>
                     <p className="text-[11px] text-slate-600">
-                      Open Supabase <strong>SQL Editor</strong>, paste the migration SQL below, and click <strong>Run</strong>.
+                      Run <code className="bg-slate-200 px-1 text-[10px]">supabase/migrations/003_sync_existing_tables_and_rls.sql</code> in SQL Editor to add missing tables/columns and RLS.
                     </p>
                   </div>
 
@@ -2761,15 +2976,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 3</span>
                     <h3 className="text-xs font-bold text-slate-900">Storage Bucket</h3>
                     <p className="text-[11px] text-slate-600">
-                      In Supabase <strong>Storage</strong>, create bucket <code className="bg-slate-200 px-1 text-[10px]">fashion-assets</code> with Public read access.
+                      Migration verifies public bucket <code className="bg-slate-200 px-1 text-[10px]">fashion-assets</code> with admin/server-only uploads.
                     </p>
                   </div>
 
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 4</span>
-                    <h3 className="text-xs font-bold text-slate-900">Set .env</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Build Vars & Secrets</h3>
                     <p className="text-[11px] text-slate-600">
-                      Add <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_URL</code> and <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_ANON_KEY</code>.
+                      Set <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_*</code> in Cloudflare Build Variables, and <code className="bg-slate-200 px-1 text-[10px]">SUPABASE_SECRET_KEY</code> + <code className="bg-slate-200 px-1 text-[10px]">ADMIN_SESSION_SECRET</code> in Worker Secrets.
                     </p>
                   </div>
                 </div>
@@ -2779,15 +2994,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="bg-white border border-slate-200 p-6 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Environment Variables Configuration (.env)</h2>
+                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Build Variables & Worker Secrets</h2>
                     <p className="text-xs text-slate-500">
-                      Never commit secrets to git. Client uses URL and public anon key only.
+                      Pass public VITE_* variables during Vite builds; keep secret keys exclusively in Cloudflare Worker Runtime Secrets.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      const template = `VITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_ANON_KEY="YOUR_SUPABASE_ANON_KEY"`;
+                      const template = `# Vite Build Variables (Public)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Cloudflare Worker Runtime Secrets (Encrypted Server-Only)\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_SECRET_KEY="YOUR_SECRET_OR_SERVICE_ROLE_KEY"\nADMIN_SESSION_SECRET="REPLACE_WITH_64_CHAR_RANDOM_SECRET"`;
                       navigator.clipboard?.writeText(template);
                       setCopiedEnvTemplate(true);
                       setTimeout(() => setCopiedEnvTemplate(false), 2000);
@@ -2795,14 +3010,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-medium border border-slate-300"
                   >
                     {copiedEnvTemplate ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedEnvTemplate ? 'Copied to Clipboard' : 'Copy .env Template'}</span>
+                    <span>{copiedEnvTemplate ? 'Copied to Clipboard' : 'Copy Secrets Template'}</span>
                   </button>
                 </div>
 
                 <pre className="p-4 bg-slate-950 text-emerald-400 font-mono-tabular text-xs overflow-x-auto">
-{`# Client-Safe Supabase Configuration (Settings -> API in Supabase Dashboard)
+{`# Vite Build Variables (Public - Cloudflare Build Configuration & .env)
 VITE_SUPABASE_URL="https://your-project.supabase.co"
-VITE_SUPABASE_ANON_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`}
+VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
+
+# Server / Cloudflare Worker Encrypted Secrets (Never expose in VITE_*)
+SUPABASE_URL="https://your-project.supabase.co"
+SUPABASE_SECRET_KEY="your-server-only-secret-or-service-role-key"
+ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
                 </pre>
               </div>
 
@@ -2811,17 +3031,17 @@ VITE_SUPABASE_ANON_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
-                      Complete SQL Migration & Security Policies (001_initial_schema.sql)
+                      Complete SQL Migration & Security Policies (003)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Defines tables, Row Level Security, Storage rules, and atomic <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code> function.
+                      Creates missing tables/columns without altering existing data, enables strict RLS policies, configures <code className="bg-slate-100 px-1 font-mono-tabular">fashion-assets</code> Storage, and installs <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code>.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={async () => {
-                        const sqlSnippet = `-- FASHIONFLOW PRO SUPABASE SCHEMA MIGRATION\n-- File: supabase/migrations/001_initial_schema.sql\n\ncreate extension if not exists "pgcrypto";\n\ncreate table if not exists public.website_settings (\n  id integer primary key default 1 check (id = 1),\n  shop_name text not null default 'FashionFlow Pro',\n  hero_image text not null,\n  hero_images text[] not null default '{}',\n  hero_autoplay boolean not null default true,\n  hero_interval_seconds integer not null default 3,\n  hero_headline text not null,\n  hero_subtitle text not null,\n  shipping_fee numeric(10,2) not null default 15.00,\n  free_shipping_threshold numeric(10,2) not null default 250.00,\n  currency_symbol text not null default '$',\n  updated_at timestamptz not null default now()\n);\n\ncreate table if not exists public.categories (\n  id text primary key,\n  name text not null,\n  slug text unique not null,\n  description text not null default '',\n  image text not null default '',\n  display_order integer not null default 0,\n  featured boolean not null default true\n);\n\ncreate table if not exists public.products (\n  id text primary key,\n  name text not null,\n  sku text unique not null,\n  description text not null default '',\n  price numeric(10,2) not null check (price >= 0),\n  original_price numeric(10,2),\n  stock integer not null default 0 check (stock >= 0),\n  images text[] not null default '{}',\n  category_ids text[] not null default '{}',\n  sizes text[] not null default '{}',\n  colors jsonb not null default '[]'::jsonb,\n  featured boolean not null default false,\n  new_arrival boolean not null default false,\n  on_sale boolean not null default false,\n  published boolean not null default true\n);\n\ncreate table if not exists public.orders (\n  id text primary key,\n  order_number text unique not null,\n  idempotency_key text unique,\n  customer_name text not null,\n  customer_phone text not null,\n  customer_email text,\n  delivery_address text not null,\n  city text not null,\n  postal_code text,\n  order_notes text,\n  subtotal numeric(10,2) not null,\n  shipping_fee numeric(10,2) not null,\n  total numeric(10,2) not null,\n  status text not null default 'Pending',\n  is_demo boolean not null default false,\n  checkout_source text not null default 'buy_now',\n  items jsonb not null default '[]'::jsonb,\n  history jsonb not null default '[]'::jsonb,\n  created_at timestamptz not null default now()\n);\n\nalter table public.website_settings enable row level security;\nalter table public.categories enable row level security;\nalter table public.products enable row level security;\nalter table public.orders enable row level security;\n\ncreate policy "Public read settings" on public.website_settings for select using (true);\ncreate policy "Public read categories" on public.categories for select using (true);\ncreate policy "Public read published products" on public.products for select using (published = true);\ncreate policy "Public create orders" on public.orders for insert with check (true);`;
+                      onClick={() => {
+                        const sqlSnippet = `-- Run /supabase/migrations/003_sync_existing_tables_and_rls.sql in Supabase SQL Editor.`;
                         navigator.clipboard?.writeText(sqlSnippet);
                         setCopiedMigrationSql(true);
                         setTimeout(() => setCopiedMigrationSql(false), 2000);
@@ -2829,64 +3049,88 @@ VITE_SUPABASE_ANON_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`}
                       className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold whitespace-nowrap shrink-0"
                     >
                       {copiedMigrationSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedMigrationSql ? 'Copied SQL!' : 'Copy SQL Migration'}</span>
+                      <span>{copiedMigrationSql ? 'Copied Note!' : 'Copy Migration Path'}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="max-h-72 overflow-y-auto bg-slate-950 p-4 border border-slate-800 text-[11px] font-mono-tabular text-slate-300 space-y-1">
-                  <p className="text-slate-500">-- Located in workspace: /supabase/migrations/001_initial_schema.sql</p>
-                  <p className="text-slate-500">-- Run in Supabase SQL Editor (Dashboard -&gt; SQL Editor -&gt; New query -&gt; Run)</p>
-                  <p className="text-emerald-400">create extension if not exists "pgcrypto";</p>
-                  <p className="text-emerald-400">create table if not exists public.website_settings (...);</p>
-                  <p className="text-emerald-400">create table if not exists public.categories (...);</p>
-                  <p className="text-emerald-400">create table if not exists public.products (...);</p>
-                  <p className="text-emerald-400">create table if not exists public.orders (...);</p>
-                  <p className="text-amber-300">create or replace function public.create_verified_order(...) returns jsonb ...</p>
-                  <p className="text-sky-300">alter table public.products enable row level security;</p>
-                  <p className="text-sky-300">create policy "Public read published products" on public.products for select using (published = true);</p>
+                  <p className="text-slate-500">-- Files in repository:</p>
+                  <p className="text-emerald-400">supabase/migrations/001_initial_schema.sql</p>
+                  <p className="text-emerald-400">supabase/migrations/002_production_security_and_delivery.sql</p>
+                  <p className="text-amber-300">-- Includes strict RLS locking down admin_users, customer order PII, and service_role RPC execution.</p>
                 </div>
               </div>
 
               {/* Data Seeder Tool */}
               <div className="bg-white border border-slate-200 p-6 space-y-3">
-                <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">Seed Current Catalog to Supabase</h2>
                     <p className="text-xs text-slate-500">
-                      Export your {products.length} products and {categories.length} categories as PostgreSQL INSERT statements.
+                      Sync or export your {products.length} products and {categories.length} categories safely.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const catInserts = categories
-                        .map(
-                          (c) =>
-                            `insert into public.categories (id, name, slug, description, image, display_order, featured) values ('${c.id}', '${c.name.replace(/'/g, "''")}', '${c.slug}', '${c.description.replace(/'/g, "''")}', '${c.image}', ${c.displayOrder}, ${c.featured}) on conflict (id) do nothing;`
-                        )
-                        .join('\n');
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await StoreService.adminSeedDefaultsAsync();
+                          await reloadDashboardData();
+                          onStoreUpdated();
+                          showNotification(
+                            'success',
+                            res.storageMode === 'supabase'
+                              ? 'Default catalog synced to Supabase.'
+                              : 'Server memory catalog verified.'
+                          );
+                        } catch (err: any) {
+                          showNotification('error', err?.message || 'Failed to sync catalog.');
+                        }
+                      }}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Sync Defaults to DB</span>
+                    </button>
 
-                      const prodInserts = products
-                        .map(
-                          (p) =>
-                            `insert into public.products (id, name, sku, description, price, original_price, stock, images, category_ids, sizes, colors, featured, new_arrival, on_sale, published) values ('${p.id}', '${p.name.replace(/'/g, "''")}', '${p.sku}', '${p.description.replace(/'/g, "''")}', ${p.price}, ${p.originalPrice || 'null'}, ${p.stock}, array[${p.images.map((i) => `'${i}'`).join(',')}], array[${p.categoryIds.map((c) => `'${c}'`).join(',')}], array[${p.sizes.map((s) => `'${s}'`).join(',')}], '${JSON.stringify(p.colors)}'::jsonb, ${p.featured}, ${p.newArrival}, ${p.onSale}, ${p.published}) on conflict (id) do nothing;`
-                        )
-                        .join('\n');
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sqlLit = (val: string) =>
+                          `'${String(val ?? '').replace(/\0/g, '').replace(/'/g, "''")}'`;
+                        const sqlArr = (arr: string[]) =>
+                          arr.length > 0 ? `array[${arr.map(sqlLit).join(', ')}]` : `'{}'::text[]`;
 
-                      const allSql = `-- SEED DATA EXPORT FOR SUPABASE\n\n-- 1. Categories\n${catInserts}\n\n-- 2. Products\n${prodInserts}`;
-                      navigator.clipboard?.writeText(allSql);
-                      setCopiedInsertStatements(true);
-                      setTimeout(() => setCopiedInsertStatements(false), 2000);
-                    }}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-800 text-white hover:bg-emerald-700 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    {copiedInsertStatements ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedInsertStatements ? 'Copied Seed SQL!' : 'Copy Catalog Seed SQL'}</span>
-                  </button>
+                        const catInserts = categories
+                          .map(
+                            (c) =>
+                              `insert into public.categories (id, name, slug, description, image, display_order, featured) values (${sqlLit(c.id)}, ${sqlLit(c.name)}, ${sqlLit(c.slug)}, ${sqlLit(c.description)}, ${sqlLit(c.image)}, ${Number(c.displayOrder) || 0}, ${Boolean(c.featured)}) on conflict (id) do nothing;`
+                          )
+                          .join('\n');
+
+                        const prodInserts = products
+                          .map(
+                            (p) =>
+                              `insert into public.products (id, name, sku, description, price, original_price, stock, images, category_ids, sizes, colors, featured, new_arrival, on_sale, published) values (${sqlLit(p.id)}, ${sqlLit(p.name)}, ${sqlLit(p.sku)}, ${sqlLit(p.description)}, ${Number(p.price) || 0}, ${p.originalPrice != null ? Number(p.originalPrice) : 'null'}, ${Math.max(0, Math.floor(Number(p.stock) || 0))}, ${sqlArr(p.images)}, ${sqlArr(p.categoryIds)}, ${sqlArr(p.sizes)}, ${sqlLit(JSON.stringify(p.colors || []))}::jsonb, ${Boolean(p.featured)}, ${Boolean(p.newArrival)}, ${Boolean(p.onSale)}, ${Boolean(p.published)}) on conflict (id) do nothing;`
+                          )
+                          .join('\n');
+
+                        const allSql = `-- SEED DATA EXPORT FOR SUPABASE\n\n-- 1. Categories\n${catInserts}\n\n-- 2. Products\n${prodInserts}`;
+                        navigator.clipboard?.writeText(allSql);
+                        setCopiedInsertStatements(true);
+                        setTimeout(() => setCopiedInsertStatements(false), 2000);
+                      }}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-800 text-white hover:bg-emerald-700 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      {copiedInsertStatements ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedInsertStatements ? 'Copied Seed SQL!' : 'Copy Catalog Seed SQL'}</span>
+                    </button>
+                  </div>
                 </div>
                 <p className="text-xs text-slate-600">
-                  Clicking &ldquo;Copy Catalog Seed SQL&rdquo; formats your current active categories and products into SQL INSERT statements ready to run directly in your Supabase SQL Editor.
+                  Clicking &ldquo;Copy Catalog Seed SQL&rdquo; formats your current active categories and products into escaped PostgreSQL INSERT statements ready for the Supabase SQL Editor.
                 </p>
               </div>
             </div>

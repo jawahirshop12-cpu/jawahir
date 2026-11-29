@@ -93,15 +93,20 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [copiedOrderNum, setCopiedOrderNum] = useState(false);
 
-  const validateWithStore = useCallback((currentItems: CartItem[], zone: string) => {
+  const validateWithStore = useCallback(async (currentItems: CartItem[], zone: string) => {
     setIsValidating(true);
-    const result = StoreService.validateCheckout(currentItems, zone);
-    setValidatedItems(result.items);
-    setSubtotal(result.subtotal);
-    setShippingFee(result.shippingFee);
-    setTotal(result.total);
-    setValidationErrors(result.errors);
-    setIsValidating(false);
+    try {
+      const result = await StoreService.validateCheckoutAsync(currentItems, zone);
+      setValidatedItems(result.items);
+      setSubtotal(result.subtotal);
+      setShippingFee(result.shippingFee);
+      setTotal(result.total);
+      setValidationErrors(result.errors);
+    } catch (err: any) {
+      setValidationErrors([err?.message || 'Unable to verify inventory with server.']);
+    } finally {
+      setIsValidating(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -135,7 +140,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   };
 
 
-  const handleSubmitOrder = (e: React.FormEvent) => {
+  const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting || confirmedOrder) return;
 
@@ -157,7 +162,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     setIsSubmitting(true);
 
     try {
-      const result = StoreService.placeOrder({
+      const result = await StoreService.placeOrderAsync({
         idempotencyKey,
         customerName,
         customerPhone,
@@ -175,7 +180,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         setSubmitError(
           result.error || 'Unable to place order. Please check availability.'
         );
-        validateWithStore(items, deliveryZone);
+        await validateWithStore(items, deliveryZone);
         setIsSubmitting(false);
         return;
       }

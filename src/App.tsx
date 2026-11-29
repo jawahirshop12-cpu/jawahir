@@ -18,7 +18,7 @@ import type {
   CartItem,
   Order,
 } from './types';
-import { StoreService } from './services/storeService';
+import { StoreService, INITIAL_EMPTY_SETTINGS, HERO_IMAGE, sanitizeHref } from './services/storeService';
 import { ResilientImage } from './components/ResilientImage';
 import { ProductCard } from './components/ProductCard';
 import { ProductDetailModal } from './components/ProductDetailModal';
@@ -28,7 +28,17 @@ import { AdminConsole } from './components/AdminConsole';
 const CART_KEY = 'fashionflow_cart_items';
 
 export default function App() {
-  const [storeData, setStoreData] = useState(() => StoreService.getStorefront());
+  const [storeData, setStoreData] = useState<{
+    settings: WebsiteSettings;
+    categories: Category[];
+    products: Product[];
+  }>({
+    settings: INITIAL_EMPTY_SETTINGS,
+    categories: [],
+    products: [],
+  });
+  const [isLoadingStore, setIsLoadingStore] = useState(true);
+  const [storeLoadError, setStoreLoadError] = useState<string | null>(null);
 
   // Current view: 'store' | 'checkout' | 'admin'
   const [viewMode, setViewMode] = useState<'store' | 'checkout' | 'admin'>(() => {
@@ -89,6 +99,8 @@ export default function App() {
   const [lookupResult, setLookupResult] = useState<Order | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
+  const [lookupLoading, setLookupLoading] = useState(false);
+
   useEffect(() => {
     try {
       localStorage.setItem(CART_KEY, JSON.stringify(cart));
@@ -97,20 +109,27 @@ export default function App() {
     }
   }, [cart]);
 
-  const refreshStore = useCallback(() => {
-    StoreService.getStorefrontAsync().then((data) => {
+  const refreshStore = useCallback(async () => {
+    try {
+      setStoreLoadError(null);
+      const data = await StoreService.getStorefrontAsync();
+      const safeSettings: WebsiteSettings = {
+        ...INITIAL_EMPTY_SETTINGS,
+        ...(data?.settings || {}),
+      };
       setStoreData({
-        settings: data.settings,
-        categories: data.categories,
-        products: data.products,
+        settings: safeSettings,
+        categories: Array.isArray(data?.categories) ? data.categories : [],
+        products: Array.isArray(data?.products) ? data.products : [],
       });
-      if (data.settings.shopName) {
-        document.title = `${data.settings.shopName} — Fashion Storefront`;
+      if (safeSettings.shopName) {
+        document.title = `${safeSettings.shopName} — Fashion Storefront`;
       }
-    }).catch(() => {
-      const localData = StoreService.getStorefront();
-      setStoreData(localData);
-    });
+    } catch (err: any) {
+      setStoreLoadError(err?.message || 'Unable to load storefront catalog.');
+    } finally {
+      setIsLoadingStore(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -145,19 +164,22 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  const { settings, categories, products } = storeData;
+  const settings = storeData?.settings || INITIAL_EMPTY_SETTINGS;
+  const categories = Array.isArray(storeData?.categories) ? storeData.categories : [];
+  const products = Array.isArray(storeData?.products) ? storeData.products : [];
 
   // Hero Carousel & 3-Second Repeating Slideshow State
   const heroImages = useMemo(() => {
-    if (settings.heroImages && Array.isArray(settings.heroImages) && settings.heroImages.length > 0) {
-      const valid = settings.heroImages.filter((img) => typeof img === 'string' && img.trim().length > 0);
+    const imgs = settings?.heroImages;
+    if (imgs && Array.isArray(imgs) && imgs.length > 0) {
+      const valid = imgs.filter((img) => typeof img === 'string' && img.trim().length > 0);
       if (valid.length > 0) return valid;
     }
-    if (settings.heroImage) {
+    if (settings?.heroImage) {
       return [settings.heroImage];
     }
-    return ['/src/assets/images/hero_fashion_atelier_1791716726410.jpg'];
-  }, [settings.heroImages, settings.heroImage]);
+    return [HERO_IMAGE];
+  }, [settings?.heroImages, settings?.heroImage]);
 
   // Extended slides with clones at both ends for seamless infinite bidirectional navigation:
   // [LastSlideClone, ...realSlides, FirstSlideClone]
@@ -302,16 +324,23 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLookupOrder = (e: React.FormEvent) => {
+  const handleLookupOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!lookupNumberInput.trim()) return;
     setLookupError(null);
     setLookupResult(null);
-    const order = StoreService.lookupOrder(lookupNumberInput.trim());
-    if (!order) {
-      setLookupError('No order found matching that order reference.');
-    } else {
-      setLookupResult(order);
+    setLookupLoading(true);
+    try {
+      const order = await StoreService.lookupOrderAsync(lookupNumberInput.trim());
+      if (!order) {
+        setLookupError('No order found matching that order reference.');
+      } else {
+        setLookupResult(order);
+      }
+    } catch {
+      setLookupError('Unable to check order status right now. Please try again.');
+    } finally {
+      setLookupLoading(false);
     }
   };
 
@@ -550,7 +579,7 @@ export default function App() {
 
               <div className="pt-2 flex flex-wrap items-center gap-4">
                 <a
-                  href={settings.heroPrimaryButtonLink || '#shop'}
+                  href={sanitizeHref(settings.heroPrimaryButtonLink, '#shop')}
                   className="inline-flex items-center gap-2.5 px-7 py-3.5 text-xs font-semibold tracking-wider bg-white text-stone-950 hover:bg-stone-200 transition-colors whitespace-nowrap shrink-0"
                 >
                   <span>{settings.heroPrimaryButtonText || 'Shop Collection'}</span>
@@ -561,7 +590,7 @@ export default function App() {
                   <a
                     href={
                       settings.heroSecondaryButtonLink && settings.heroSecondaryButtonLink !== '#craftsmanship'
-                        ? settings.heroSecondaryButtonLink
+                        ? sanitizeHref(settings.heroSecondaryButtonLink, '#shop')
                         : '#shop'
                     }
                     className="inline-flex items-center gap-2 px-6 py-3.5 text-xs font-semibold tracking-wider border border-white/70 text-white hover:bg-white/15 transition-colors whitespace-nowrap shrink-0"
@@ -725,8 +754,34 @@ export default function App() {
           </div>
         </div>
 
-        {/* Product Cards Grid or Graceful Empty State */}
-        {displayedProducts.length === 0 ? (
+        {/* Product Cards Grid or Graceful Loading / Empty State */}
+        {isLoadingStore && products.length === 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="bg-white border border-stone-200 animate-pulse">
+                <div className="aspect-[3/4] bg-stone-200" />
+                <div className="p-5 space-y-3">
+                  <div className="h-4 bg-stone-200 w-3/4" />
+                  <div className="h-3 bg-stone-100 w-1/2" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : storeLoadError && products.length === 0 ? (
+          <div className="bg-white border border-stone-200 p-12 text-center max-w-lg mx-auto my-8 space-y-4">
+            <h3 className="text-xl font-serif-display font-semibold text-stone-900">
+              Unable to Load Storefront
+            </h3>
+            <p className="text-xs text-stone-500 leading-relaxed">{storeLoadError}</p>
+            <button
+              type="button"
+              onClick={refreshStore}
+              className="px-5 py-2.5 text-xs font-semibold bg-stone-900 text-white hover:bg-stone-800 whitespace-nowrap shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        ) : displayedProducts.length === 0 ? (
           <div className="bg-white border border-stone-200 p-12 text-center max-w-lg mx-auto my-8 space-y-4">
             <h3 className="text-xl font-serif-display font-semibold text-stone-900">
               No Pieces in this Category
@@ -815,18 +870,18 @@ export default function App() {
           <div className="space-y-2.5">
             <h3 className="font-semibold text-white tracking-wide">Editorial & Social</h3>
             <div className="flex flex-col space-y-1.5">
-              {settings.instagramUrl && (
-                <a href={settings.instagramUrl} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
+              {sanitizeHref(settings.instagramUrl, '') && (
+                <a href={sanitizeHref(settings.instagramUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
                   Instagram
                 </a>
               )}
-              {settings.facebookUrl && (
-                <a href={settings.facebookUrl} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
+              {sanitizeHref(settings.facebookUrl, '') && (
+                <a href={sanitizeHref(settings.facebookUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
                   Facebook
                 </a>
               )}
-              {settings.pinterestUrl && (
-                <a href={settings.pinterestUrl} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
+              {sanitizeHref(settings.pinterestUrl, '') && (
+                <a href={sanitizeHref(settings.pinterestUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
                   Pinterest
                 </a>
               )}
@@ -1038,8 +1093,12 @@ export default function App() {
                 placeholder="Order # (e.g. FFP-2026-1001)"
                 className="flex-1 px-3 py-2 text-xs border border-stone-300 font-mono-tabular"
               />
-              <button type="submit" className="px-4 py-2 text-xs font-semibold bg-stone-900 text-white">
-                Check
+              <button
+                type="submit"
+                disabled={lookupLoading}
+                className="px-4 py-2 text-xs font-semibold bg-stone-900 text-white disabled:opacity-50"
+              >
+                {lookupLoading ? '...' : 'Check'}
               </button>
             </form>
 
