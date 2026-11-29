@@ -58,10 +58,17 @@ export function sanitizeLinkUrl(url: string | null | undefined, fallback = ''): 
   if (trimmed.startsWith('#') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
     return trimmed;
   }
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  const candidate =
+    !hasExplicitScheme &&
+    !trimmed.includes(' ') &&
+    /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)
+      ? `https://${trimmed}`
+      : trimmed;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return trimmed;
+      return candidate;
     }
   } catch {
     return fallback;

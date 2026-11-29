@@ -2855,6 +2855,65 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       className="w-full px-3 py-2 text-xs border border-slate-300"
                     />
                   </div>
+                  <div className="sm:col-span-2 pt-2 border-t border-slate-100">
+                    <p className="text-xs font-semibold text-slate-800 mb-1">Social Media Links</p>
+                    <p className="text-[11px] text-slate-500 mb-3">
+                      Add full profile URLs to display them in the website footer. Leave any field blank to automatically hide that social link/icon on the live site.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div>
+                        <label
+                          htmlFor="settings-instagram-url"
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Instagram URL
+                        </label>
+                        <input
+                          id="settings-instagram-url"
+                          type="text"
+                          inputMode="url"
+                          value={settings.instagramUrl || ''}
+                          onChange={(e) => setSettings({ ...settings, instagramUrl: e.target.value })}
+                          placeholder="https://instagram.com/yourbrand"
+                          className="w-full px-3 py-2 text-xs border border-slate-300"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="settings-facebook-url"
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Facebook URL
+                        </label>
+                        <input
+                          id="settings-facebook-url"
+                          type="text"
+                          inputMode="url"
+                          value={settings.facebookUrl || ''}
+                          onChange={(e) => setSettings({ ...settings, facebookUrl: e.target.value })}
+                          placeholder="https://facebook.com/yourbrand"
+                          className="w-full px-3 py-2 text-xs border border-slate-300"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="settings-pinterest-url"
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Pinterest URL
+                        </label>
+                        <input
+                          id="settings-pinterest-url"
+                          type="text"
+                          inputMode="url"
+                          value={settings.pinterestUrl || ''}
+                          onChange={(e) => setSettings({ ...settings, pinterestUrl: e.target.value })}
+                          placeholder="https://pinterest.com/yourbrand"
+                          className="w-full px-3 py-2 text-xs border border-slate-300"
+                        />
+                      </div>
+                    </div>
+                  </div>
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Footer Copyright</label>
                     <input

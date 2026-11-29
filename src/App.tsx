@@ -824,92 +824,164 @@ export default function App() {
 
 
       {/* 4. FOOTER WITH DISCREET ADMIN LOCK ICON */}
-      <footer className="bg-stone-950 text-stone-400 border-t border-stone-800 mt-auto">
-        <div className="max-w-7xl mx-auto px-6 py-14 grid grid-cols-1 md:grid-cols-4 gap-10 text-xs">
-          <div className="space-y-3">
-            <span className="text-lg font-serif-display font-bold tracking-wider text-white block">
-              {settings.shopName}
-            </span>
-            <p className="text-stone-400 leading-relaxed">
-              {settings.featuredSectionSubtitle}
-            </p>
-          </div>
+      {(() => {
+        const instagramHref = sanitizeHref(settings.instagramUrl, '');
+        const facebookHref = sanitizeHref(settings.facebookUrl, '');
+        const pinterestHref = sanitizeHref(settings.pinterestUrl, '');
+        const hasSocialLinks = Boolean(instagramHref || facebookHref || pinterestHref);
 
-          <div className="space-y-2.5">
-            <h3 className="font-semibold text-white tracking-wide">Collections</h3>
-            <ul className="space-y-1.5">
-              {categories.slice(0, 6).map((cat) => (
-                <li key={cat.id}>
-                  <a
-                    href="#shop"
-                    onClick={() => setSelectedCategoryId(cat.id)}
-                    className="hover:text-white transition-colors"
-                  >
-                    {cat.name}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="space-y-2.5">
-            <h3 className="font-semibold text-white tracking-wide">Client Concierge</h3>
-            <p>{settings.contactAddress}</p>
-            <p className="font-mono-tabular">{settings.contactPhone}</p>
-            <p>{settings.contactEmail}</p>
-            <button
-              type="button"
-              onClick={() => setOrderLookupOpen(true)}
-              className="inline-flex items-center gap-1.5 text-stone-200 hover:text-white underline underline-offset-4 pt-1"
+        return (
+          <footer className="bg-stone-950 text-stone-400 border-t border-stone-800 mt-auto">
+            <div
+              className={`max-w-7xl mx-auto px-6 py-14 grid grid-cols-1 ${
+                hasSocialLinks ? 'md:grid-cols-4' : 'md:grid-cols-3'
+              } gap-10 text-xs`}
             >
-              <PackageSearch className="w-3.5 h-3.5" />
-              <span>Track Order Receipt</span>
-            </button>
-          </div>
+              <div className="space-y-3">
+                <span className="text-lg font-serif-display font-bold tracking-wider text-white block">
+                  {settings.shopName}
+                </span>
+                <p className="text-stone-400 leading-relaxed">
+                  {settings.featuredSectionSubtitle}
+                </p>
+              </div>
 
-          <div className="space-y-2.5">
-            <h3 className="font-semibold text-white tracking-wide">Editorial & Social</h3>
-            <div className="flex flex-col space-y-1.5">
-              {sanitizeHref(settings.instagramUrl, '') && (
-                <a href={sanitizeHref(settings.instagramUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
-                  Instagram
-                </a>
-              )}
-              {sanitizeHref(settings.facebookUrl, '') && (
-                <a href={sanitizeHref(settings.facebookUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
-                  Facebook
-                </a>
-              )}
-              {sanitizeHref(settings.pinterestUrl, '') && (
-                <a href={sanitizeHref(settings.pinterestUrl, '')} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
-                  Pinterest
-                </a>
+              <div className="space-y-2.5">
+                <h3 className="font-semibold text-white tracking-wide">Collections</h3>
+                <ul className="space-y-1.5">
+                  {categories.slice(0, 6).map((cat) => (
+                    <li key={cat.id}>
+                      <a
+                        href="#shop"
+                        onClick={() => setSelectedCategoryId(cat.id)}
+                        className="hover:text-white transition-colors"
+                      >
+                        {cat.name}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="space-y-2.5">
+                <h3 className="font-semibold text-white tracking-wide">Client Concierge</h3>
+                <p>{settings.contactAddress}</p>
+                <p className="font-mono-tabular">{settings.contactPhone}</p>
+                <p>{settings.contactEmail}</p>
+                <button
+                  type="button"
+                  onClick={() => setOrderLookupOpen(true)}
+                  className="inline-flex items-center gap-1.5 text-stone-200 hover:text-white underline underline-offset-4 pt-1"
+                >
+                  <PackageSearch className="w-3.5 h-3.5" />
+                  <span>Track Order Receipt</span>
+                </button>
+              </div>
+
+              {hasSocialLinks && (
+                <div className="space-y-2.5">
+                  <h3 className="font-semibold text-white tracking-wide">Editorial & Social</h3>
+                  <div className="flex flex-col space-y-2">
+                    {instagramHref && (
+                      <a
+                        href={instagramHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label="Instagram"
+                        className="inline-flex items-center gap-2 hover:text-white transition-colors w-fit"
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="w-3.5 h-3.5 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+                          <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                          <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+                        </svg>
+                        <span>Instagram</span>
+                      </a>
+                    )}
+                    {facebookHref && (
+                      <a
+                        href={facebookHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label="Facebook"
+                        className="inline-flex items-center gap-2 hover:text-white transition-colors w-fit"
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="w-3.5 h-3.5 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z" />
+                        </svg>
+                        <span>Facebook</span>
+                      </a>
+                    )}
+                    {pinterestHref && (
+                      <a
+                        href={pinterestHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label="Pinterest"
+                        className="inline-flex items-center gap-2 hover:text-white transition-colors w-fit"
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="w-3.5 h-3.5 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <circle cx="12" cy="12" r="9.5" />
+                          <path d="M10.6 15.8c.5.3 1.1.5 1.8.5 2.4 0 4.1-2 4.1-4.6 0-2.5-1.9-4.2-4.4-4.2-2.7 0-4.6 1.7-4.6 4 0 1 .4 1.9 1.1 2.3.1.1.2 0 .2-.1l.2-.9c0-.1 0-.2-.1-.3-.2-.3-.4-.8-.4-1.3 0-1.6 1.2-2.8 3.2-2.8 1.8 0 2.9 1.1 2.9 2.7 0 1.9-1 3.3-2.3 3.3-.7 0-1.3-.6-1.1-1.3l.6-2.4c.1-.5 0-1-.5-1-.5 0-1 .5-1 1.2 0 .5.2.9.2.9l-.9 3.9c-.2.9-.1 2 0 2.4" />
+                        </svg>
+                        <span>Pinterest</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
-          </div>
-        </div>
 
-        {/* Bottom copyright and discreet lock icon */}
-        <div className="border-t border-stone-900 px-6 py-5">
-          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4 text-[11px] text-stone-500">
-            <p>{settings.footerText}</p>
+            {/* Bottom copyright and discreet lock icon */}
+            <div className="border-t border-stone-900 px-6 py-5">
+              <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4 text-[11px] text-stone-500">
+                <p>{settings.footerText}</p>
 
-            {/* Small discreet lock icon */}
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('admin');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              aria-label="Admin Login"
-              title="Admin Login"
-              className="inline-flex items-center justify-center text-stone-500 hover:text-stone-300 transition-colors p-1.5 focus:outline-none"
-            >
-              <Lock className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      </footer>
+                {/* Small discreet lock icon */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode('admin');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  aria-label="Admin Login"
+                  title="Admin Login"
+                  className="inline-flex items-center justify-center text-stone-500 hover:text-stone-300 transition-colors p-1.5 focus:outline-none"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </footer>
+        );
+      })()}
 
       {/* MODAL: PRODUCT DETAILS */}
       {detailModalState && (
