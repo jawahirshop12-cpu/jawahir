@@ -80,17 +80,27 @@ export function getActiveSupabaseUrl(): string {
   return runtimeUrl;
 }
 
+export function getActiveSupabaseKey(): string {
+  return runtimeKey;
+}
+
+let publicConfigProbeDone = false;
+
 /**
  * Ensures a configured Supabase browser client exists.
  * Uses Vite build-time VITE_SUPABASE_* variables first, and if omitted at build time,
- * safely retrieves only the public URL + publishable key from /api/public-config.
+ * safely retrieves only the public URL + publishable key from /api/public-config when a backend exists.
  */
 export async function ensureSupabaseClientAsync(): Promise<SupabaseClient | null> {
   if (runtimeClient) return runtimeClient;
+  if (publicConfigProbeDone) return null;
 
+  publicConfigProbeDone = true;
   try {
     const res = await fetch('/api/public-config', { method: 'GET', cache: 'no-store' });
-    if (!res.ok) return null;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !contentType.includes('application/json')) return null;
+
     const data = (await res.json()) as {
       supabaseUrl?: string;
       supabasePublishableKey?: string;
@@ -105,6 +115,14 @@ export async function ensureSupabaseClientAsync(): Promise<SupabaseClient | null
     }
   } catch {
     // ignore network failure here; caller surfaces friendly setup message
+  }
+  return null;
+}
+
+export async function getActiveSupabaseConfig(): Promise<{ url: string; key: string } | null> {
+  await ensureSupabaseClientAsync();
+  if (runtimeUrl && runtimeKey && isValidSupabaseConfig(runtimeUrl, runtimeKey)) {
+    return { url: runtimeUrl, key: runtimeKey };
   }
   return null;
 }
@@ -453,47 +471,81 @@ export async function testSupabaseConnection(): Promise<{
 }> {
   const start = performance.now();
   try {
-    const res = await fetch('/api/health', {
-      method: 'GET',
-      cache: 'no-store',
-    });
-    const data = await res.json();
-    const latencyMs =
-      typeof data.latencyMs === 'number' && data.latencyMs > 0
-        ? data.latencyMs
-        : Math.round(performance.now() - start);
-
-    if (data.connected && data.hasTables) {
-      return {
-        connected: true,
-        latencyMs,
-        message: String(data.message || 'Connected to Supabase PostgreSQL.'),
-        hasTables: true,
-        storageMode: 'supabase',
-      };
+    // When running without Vite build-time env vars (e.g., server-provided runtime env), check /api/health first
+    if (!isSupabaseConfigured()) {
+      try {
+        const res = await fetch('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+        });
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          const latencyMs =
+            typeof data.latencyMs === 'number' && data.latencyMs > 0
+              ? data.latencyMs
+              : Math.round(performance.now() - start);
+          if (data.connected && data.hasTables) {
+            return {
+              connected: true,
+              latencyMs,
+              message: String(data.message || 'Connected to Supabase PostgreSQL.'),
+              hasTables: true,
+              storageMode: 'supabase',
+            };
+          }
+          if (data.storageMode === 'supabase') {
+            return {
+              connected: Boolean(data.connected),
+              latencyMs,
+              message: String(data.message || 'Supabase connection issue.'),
+              hasTables: Boolean(data.hasTables),
+              storageMode: 'supabase',
+            };
+          }
+        }
+      } catch {
+        // Ignore missing /api/health on static hosts like Cloudflare Pages
+      }
     }
 
-    // Also test direct browser Supabase client connectivity if VITE_* is configured
+    // Direct browser Supabase client check (works 100% client-side on Cloudflare Pages)
     const client = await ensureSupabaseClientAsync();
     if (client) {
+      const clientStart = performance.now();
       const { error } = await client.from('website_settings').select('shop_name').limit(1);
-      const clientLatency = Math.round(performance.now() - start);
+      const clientLatency = Math.round(performance.now() - clientStart);
       if (!error) {
+        const [authRpc, lookupRpc] = await Promise.all([
+          client.rpc('get_admin_auth_status'),
+          client.rpc('lookup_order_status', { p_order_number: '__HEALTH_CHECK__' }),
+        ]);
+        const missingMigrations: string[] = [];
+        if (lookupRpc.error) missingMigrations.push('004_supabase_auth_and_rls_hardening.sql');
+        if (authRpc.error) missingMigrations.push('005_restore_username_auth.sql');
+
+        const note =
+          missingMigrations.length > 0
+            ? ` Note: Run ${missingMigrations.join(' and ')} in Supabase SQL Editor.`
+            : ' All visitors and devices share live data.';
+
         return {
           connected: true,
           latencyMs: clientLatency,
-          message: `Connected directly to shared Supabase PostgreSQL (${clientLatency}ms).`,
+          message: `Connected directly to shared Supabase PostgreSQL (${clientLatency}ms).${note}`,
           hasTables: true,
           storageMode: 'supabase',
         };
       }
       const missingTable =
-        error.code === '42P01' || error.message.toLowerCase().includes('does not exist');
+        error.code === '42P01' ||
+        error.code === 'PGRST205' ||
+        error.message.toLowerCase().includes('does not exist');
       return {
         connected: missingTable,
         latencyMs: clientLatency,
         message: missingTable
-          ? 'Connected to Supabase project, but required tables do not exist yet. Run migrations 003 and 004.'
+          ? 'Connected to Supabase project, but required tables do not exist yet. Run migrations 003, 004, and 005 in Supabase SQL Editor.'
           : `Supabase check error: ${error.message}`,
         hasTables: false,
         storageMode: 'supabase',
@@ -501,11 +553,12 @@ export async function testSupabaseConnection(): Promise<{
     }
 
     return {
-      connected: Boolean(data.connected),
-      latencyMs,
-      message: String(data.message || 'Supabase is not configured.'),
-      hasTables: Boolean(data.hasTables),
-      storageMode: data.storageMode === 'supabase' ? 'supabase' : 'unconfigured',
+      connected: false,
+      latencyMs: Math.round(performance.now() - start),
+      message:
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in your Cloudflare Pages build environment variables and redeploy.',
+      hasTables: false,
+      storageMode: 'unconfigured',
     };
   } catch (err: any) {
     const latencyMs = Math.round(performance.now() - start);

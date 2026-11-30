@@ -66,10 +66,27 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
+        hmr: process.env.ENABLE_HMR === 'true',
+        ws: process.env.ENABLE_HMR === 'true' ? {} : false,
       },
       appType: 'spa',
     });
+    if (process.env.ENABLE_HMR !== 'true') {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result?.code) return next();
+          const patched = result.code
+            .replace(/transport\.connect\(createHMRHandler\(handleMessage\)\);?/g, '')
+            .replace(/setupForwardConsoleHandler\(transport,\s*forwardConsole\);?/g, '');
+          res.status(200).setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(patched);
+        } catch {
+          next();
+        }
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

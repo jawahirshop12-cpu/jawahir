@@ -22,7 +22,8 @@ export default defineConfig(() => {
     server: {
       port: 3000,
       host: '0.0.0.0',
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: process.env.ENABLE_HMR === 'true',
+      ws: process.env.ENABLE_HMR === 'true' ? {} : false,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

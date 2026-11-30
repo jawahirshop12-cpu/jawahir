@@ -721,7 +721,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               </div>
               <p className="leading-relaxed">
                 {adminStatus.connectionError ||
-                  'Ensure SUPABASE_URL / VITE_SUPABASE_URL and keys are set and database migrations have been run in Supabase SQL Editor.'}
+                  'Ensure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY are set in your Cloudflare Pages build variables and migrations 003–005 have been run in Supabase SQL Editor.'}
               </p>
             </div>
           )}
@@ -3102,9 +3102,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 4</span>
-                    <h3 className="text-xs font-bold text-slate-900">Build Vars &amp; Secrets</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Cloudflare Pages Vars</h3>
                     <p className="text-[11px] text-slate-600">
-                      Set <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_URL</code> + <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_PUBLISHABLE_KEY</code> in Cloudflare Build Variables (plus Worker runtime env vars).
+                      Set <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_URL</code> + <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_PUBLISHABLE_KEY</code> in Cloudflare Pages Build Variables and redeploy.
                     </p>
                   </div>
                 </div>
@@ -3114,15 +3114,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="bg-white border border-slate-200 p-6 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Build Variables &amp; Worker Runtime Env</h2>
+                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Pages Build Variables (Client-Side) &amp; Optional Server Env</h2>
                     <p className="text-xs text-slate-500">
-                      Pass public VITE_* variables during Vite builds; keep secret/service_role keys strictly in Worker Runtime Secrets.
+                      Cloudflare Pages only needs the public <code className="bg-slate-100 px-1 font-mono-tabular">VITE_*</code> variables during build. Never put secret or service_role keys in <code className="bg-slate-100 px-1 font-mono-tabular">VITE_*</code>.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      const template = `# Vite Build Variables (Public)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Cloudflare Worker Runtime Variables\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n# Optional Encrypted Secrets (Server-Only)\nSUPABASE_SERVICE_ROLE_KEY="YOUR_SERVICE_ROLE_OR_SECRET_KEY"\nADMIN_SESSION_SECRET="YOUR_RANDOM_32_CHAR_SESSION_SECRET"`;
+                      const template = `# Cloudflare Pages Build Variables (Required — Public Client-Side)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Optional Server / Worker Runtime Variables (Only needed if deploying worker.ts or Express)\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"`;
                       navigator.clipboard?.writeText(template);
                       setCopiedEnvTemplate(true);
                       setTimeout(() => setCopiedEnvTemplate(false), 2000);
@@ -3135,16 +3135,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
 
                 <pre className="p-4 bg-slate-950 text-emerald-400 font-mono-tabular text-xs overflow-x-auto">
-{`# Vite Build Variables (Public - Cloudflare Build Variables & .env)
+{`# Cloudflare Pages Build Variables (Public - Required for 100% Client-Side Mode)
 VITE_SUPABASE_URL="https://your-project.supabase.co"
 VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
 
-# Cloudflare Worker Runtime Variables
+# Optional Worker / Express Runtime Variables (Not needed on static Cloudflare Pages)
 SUPABASE_URL="https://your-project.supabase.co"
-SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
-# Optional Encrypted Worker Secrets (Never expose in VITE_*)
-SUPABASE_SERVICE_ROLE_KEY="your-server-only-secret-or-service-role-key"
-ADMIN_SESSION_SECRET="your-random-32-char-session-secret"`}
+SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"`}
                 </pre>
               </div>
 
