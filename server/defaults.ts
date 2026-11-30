@@ -550,23 +550,304 @@ export function mapSupabaseOrderRow(row: any): Order {
   return {
     id: String(row.id),
     orderNumber: row.order_number || `FFP-${row.id}`,
-    customerName: row.customer_name,
-    customerPhone: row.customer_phone,
+    customerName: row.customer_name || '',
+    customerPhone: row.customer_phone || '',
     customerEmail: row.customer_email || '',
-    deliveryAddress: row.delivery_address,
-    city: row.city,
+    deliveryAddress: row.delivery_address || '',
+    city: row.city || '',
     postalCode: row.postal_code || '',
     orderNotes: row.order_notes || '',
     items,
-    subtotal: Number(row.subtotal),
-    shippingFee: Number(row.shipping_fee),
-    total: Number(row.total),
+    subtotal: Number(row.subtotal ?? 0),
+    shippingFee: Number(row.shipping_fee ?? 0),
+    total: Number(row.total ?? 0),
     deliveryZone: row.delivery_zone || undefined,
-    status: row.status as OrderStatus,
+    status: (row.status || 'Pending') as OrderStatus,
     isDemo: row.is_demo ?? false,
     checkoutSource: row.checkout_source || 'buy_now',
     history: Array.isArray(row.history) ? row.history : [],
     createdAt: row.created_at || new Date().toISOString(),
     updatedAt: row.updated_at || new Date().toISOString(),
+  };
+}
+
+export function buildSettingsDbPayload(s: WebsiteSettings): Record<string, unknown> {
+  const heroImgs =
+    Array.isArray(s.heroImages) && s.heroImages.length > 0
+      ? s.heroImages.map((u) => sanitizeImageUrl(u)).filter(Boolean)
+      : s.heroImage
+      ? [sanitizeImageUrl(s.heroImage)].filter(Boolean)
+      : [HERO_IMAGE];
+
+  const primaryHero = heroImgs[0] || sanitizeImageUrl(s.heroImage, HERO_IMAGE) || HERO_IMAGE;
+
+  return {
+    id: 1,
+    shop_name: String(s.shopName || 'FASHIONFLOW PRO').trim(),
+    logo_url: sanitizeImageUrl(s.logoUrl, ''),
+    announcement_text: String(s.announcementText || ''),
+    hero_image: primaryHero,
+    hero_images: heroImgs,
+    hero_autoplay: s.heroAutoplay !== false,
+    hero_interval_seconds: Math.max(1, Math.min(30, Number(s.heroIntervalSeconds) || 3)),
+    hero_image_position: ['center', 'top', 'bottom', 'left', 'right'].includes(s.heroImagePosition)
+      ? s.heroImagePosition
+      : 'center',
+    hero_overlay_opacity: Math.max(10, Math.min(90, Number(s.heroOverlayOpacity) || 40)),
+    hero_headline: String(s.heroHeadline || ''),
+    hero_subtitle: String(s.heroSubtitle || ''),
+    hero_primary_button_text: String(s.heroPrimaryButtonText || 'Shop Collection'),
+    hero_primary_button_link: sanitizeLinkUrl(s.heroPrimaryButtonLink, '#shop'),
+    hero_secondary_button_text: String(s.heroSecondaryButtonText || 'Explore Lookbook'),
+    hero_secondary_button_link: sanitizeLinkUrl(s.heroSecondaryButtonLink, '#craftsmanship'),
+    show_secondary_button: Boolean(s.showSecondaryButton),
+    featured_section_title: String(s.featuredSectionTitle || ''),
+    featured_section_subtitle: String(s.featuredSectionSubtitle || ''),
+    show_editorial_section: Boolean(s.showEditorialSection),
+    editorial_title: String(s.editorialTitle || ''),
+    editorial_text: String(s.editorialText || ''),
+    contact_phone: String(s.contactPhone || ''),
+    contact_email: String(s.contactEmail || ''),
+    contact_address: String(s.contactAddress || ''),
+    instagram_url: sanitizeLinkUrl(s.instagramUrl, ''),
+    facebook_url: sanitizeLinkUrl(s.facebookUrl, ''),
+    pinterest_url: sanitizeLinkUrl(s.pinterestUrl, ''),
+    footer_text: String(s.footerText || ''),
+    shipping_fee: Math.max(0, Number(s.shippingFee) || 0),
+    free_shipping_threshold: Math.max(0, Number(s.freeShippingThreshold) || 0),
+    enable_delivery_fee: s.enableDeliveryFee !== false,
+    delivery_fee_in_dhaka: Math.max(0, Number(s.deliveryFeeInDhaka ?? 100)),
+    delivery_fee_out_of_dhaka: Math.max(0, Number(s.deliveryFeeOutOfDhaka ?? 120)),
+    delivery_in_dhaka_label: String(s.deliveryInDhakaLabel || 'In Dhaka'),
+    delivery_out_of_dhaka_label: String(s.deliveryOutOfDhakaLabel || 'Out of Dhaka'),
+    delivery_info: String(s.deliveryInfo || ''),
+    return_policy: String(s.returnPolicy || ''),
+    currency_symbol: String(s.currencySymbol || '$'),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export function buildProductDbPayload(p: Product, omitId = false): Record<string, unknown> {
+  const safeImages = (Array.isArray(p.images) ? p.images : [])
+    .map((u) => sanitizeImageUrl(u))
+    .filter(Boolean);
+
+  const payload: Record<string, unknown> = {
+    name: p.name.trim(),
+    sku: p.sku.trim(),
+    description: p.description || '',
+    price: Math.max(0, Number(p.price) || 0),
+    original_price:
+      p.originalPrice != null && Number(p.originalPrice) >= Number(p.price)
+        ? Number(p.originalPrice)
+        : null,
+    stock: Math.max(0, Math.floor(Number(p.stock) || 0)),
+    images: safeImages.length > 0 ? safeImages : [HERO_IMAGE],
+    category_ids: Array.isArray(p.categoryIds) ? p.categoryIds.map(String) : [],
+    sizes: Array.isArray(p.sizes) && p.sizes.length > 0 ? p.sizes : ['Standard'],
+    colors: Array.isArray(p.colors) ? p.colors : [],
+    featured: Boolean(p.featured),
+    new_arrival: Boolean(p.newArrival),
+    on_sale: Boolean(p.onSale),
+    published: Boolean(p.published),
+    is_demo: Boolean(p.isDemo),
+    created_at: p.createdAt || new Date().toISOString(),
+    updated_at: p.updatedAt || new Date().toISOString(),
+  };
+
+  if (!omitId && p.id) {
+    payload.id = p.id;
+  }
+  return payload;
+}
+
+export function buildCategoryDbPayload(c: Category, omitId = false): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    name: c.name.trim(),
+    slug: c.slug.trim(),
+    description: c.description || '',
+    image: sanitizeImageUrl(c.image, IMG_MENS_COAT) || IMG_MENS_COAT,
+    display_order: Number(c.displayOrder) || 0,
+    featured: Boolean(c.featured),
+    updated_at: new Date().toISOString(),
+  };
+  if (!omitId && c.id) {
+    payload.id = c.id;
+  }
+  return payload;
+}
+
+export function computeDeliveryFee(
+  settings: WebsiteSettings,
+  selectedDeliveryZone?: string
+): { shippingFee: number; deliveryZone: string; isDeliveryFeeEnabled: boolean } {
+  const isFeeEnabled = settings.enableDeliveryFee !== false;
+  if (!isFeeEnabled) {
+    return { shippingFee: 0, deliveryZone: 'Free Delivery', isDeliveryFeeEnabled: false };
+  }
+
+  const isOutOfDhaka =
+    selectedDeliveryZone === 'out_of_dhaka' ||
+    selectedDeliveryZone === 'Out of Dhaka' ||
+    (Boolean(settings.deliveryOutOfDhakaLabel) &&
+      selectedDeliveryZone === settings.deliveryOutOfDhakaLabel);
+
+  if (isOutOfDhaka) {
+    return {
+      shippingFee: Number(settings.deliveryFeeOutOfDhaka ?? 120),
+      deliveryZone: settings.deliveryOutOfDhakaLabel || 'Out of Dhaka',
+      isDeliveryFeeEnabled: true,
+    };
+  }
+
+  return {
+    shippingFee: Number(settings.deliveryFeeInDhaka ?? 100),
+    deliveryZone: settings.deliveryInDhakaLabel || 'In Dhaka',
+    isDeliveryFeeEnabled: true,
+  };
+}
+
+export function validateCartAgainstCatalog(
+  items: { productId: string; size?: string; color?: string; quantity: number }[],
+  products: Product[],
+  settings: WebsiteSettings,
+  selectedDeliveryZone?: string
+) {
+  const validatedItems: {
+    productId: string;
+    productName: string;
+    sku: string;
+    image: string;
+    size: string;
+    color: string;
+    quantity: number;
+    unitPrice: number;
+    lineTotal: number;
+  }[] = [];
+  const errors: string[] = [];
+  const { shippingFee, deliveryZone, isDeliveryFeeEnabled } = computeDeliveryFee(
+    settings,
+    selectedDeliveryZone
+  );
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return {
+      valid: false,
+      errors: ['No garments selected for checkout.'],
+      items: validatedItems,
+      subtotal: 0,
+      shippingFee,
+      total: shippingFee,
+      freeShippingThreshold: settings.freeShippingThreshold,
+      currencySymbol: settings.currencySymbol,
+      deliveryZone,
+      isDeliveryFeeEnabled,
+    };
+  }
+
+  for (const item of items) {
+    const prod = products.find((p) => p.id === item.productId && p.published);
+    if (!prod) {
+      errors.push(`A selected item (${item.productId}) is no longer available.`);
+      continue;
+    }
+
+    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    if (prod.stock <= 0) {
+      errors.push(`"${prod.name}" is currently sold out.`);
+      continue;
+    }
+    if (qty > prod.stock) {
+      errors.push(`Only ${prod.stock} unit(s) of "${prod.name}" remain in inventory.`);
+    }
+
+    const selectedSize =
+      item.size && prod.sizes.includes(item.size)
+        ? item.size
+        : prod.sizes[0] || 'Standard';
+
+    const validColors = prod.colors.map((c) => c.name);
+    const selectedColor =
+      item.color && validColors.includes(item.color)
+        ? item.color
+        : prod.colors[0]?.name || 'Default';
+
+    const actualQty = Math.min(qty, prod.stock);
+    const unitPrice = Number(prod.price);
+    const lineTotal = Number((unitPrice * actualQty).toFixed(2));
+
+    validatedItems.push({
+      productId: prod.id,
+      productName: prod.name,
+      sku: prod.sku,
+      image: normalizeImageUrl(prod.images[0]) || HERO_IMAGE,
+      size: selectedSize,
+      color: selectedColor,
+      quantity: actualQty,
+      unitPrice,
+      lineTotal,
+    });
+  }
+
+  const subtotal = Number(
+    validatedItems.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2)
+  );
+  const total = Number((subtotal + shippingFee).toFixed(2));
+
+  return {
+    valid: errors.length === 0 && validatedItems.length > 0,
+    errors,
+    items: validatedItems,
+    subtotal,
+    shippingFee,
+    total,
+    freeShippingThreshold: settings.freeShippingThreshold,
+    currencySymbol: settings.currencySymbol,
+    deliveryZone,
+    isDeliveryFeeEnabled,
+  };
+}
+
+export function maskCustomerName(name: string): string {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return 'Customer';
+  return parts
+    .map((part) => {
+      if (part.length <= 1) return '*';
+      if (part.length === 2) return `${part[0]}*`;
+      return `${part[0]}${'*'.repeat(Math.min(4, part.length - 2))}${part[part.length - 1]}`;
+    })
+    .join(' ');
+}
+
+export function computeStatistics(products: Product[], orders: Order[]) {
+  const realOrders = orders.filter((o) => !o.isDemo);
+  const demoOrders = orders.filter((o) => o.isDemo);
+
+  const realSales = realOrders
+    .filter((o) => o.status !== 'Cancelled')
+    .reduce((sum, o) => sum + o.total, 0);
+
+  const demoSales = demoOrders
+    .filter((o) => o.status !== 'Cancelled')
+    .reduce((sum, o) => sum + o.total, 0);
+
+  const lowStock = products.filter((p) => p.stock <= 5);
+
+  return {
+    totalOrders: orders.length,
+    realOrdersCount: realOrders.length,
+    demoOrdersCount: demoOrders.length,
+    totalSales: Number((realSales + demoSales).toFixed(2)),
+    realSales: Number(realSales.toFixed(2)),
+    demoSales: Number(demoSales.toFixed(2)),
+    pendingOrders: orders.filter((o) => o.status === 'Pending').length,
+    totalProducts: products.length,
+    publishedProducts: products.filter((p) => p.published).length,
+    lowStockProducts: lowStock,
+    recentOrders: orders.slice(0, 10),
   };
 }

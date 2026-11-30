@@ -45,6 +45,7 @@ import {
   StoreService,
   DEFAULT_HERO_IMAGES,
   type AdminStatusResponse,
+  type AdminUserSession,
 } from '../services/storeService';
 import { ResilientImage } from './ResilientImage';
 import { testSupabaseConnection } from '../lib/supabase';
@@ -63,31 +64,21 @@ type AdminTab =
   | 'supabase'
   | 'security';
 
-interface AdminUser {
-  username: string;
-  role: 'admin';
-  mustChangePassword: boolean;
-}
-
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
   onExitAdmin,
   onStoreUpdated,
 }) => {
-  // Session token kept in React memory only
-  const [token, setToken] = useState<string | null>(null);
-  const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
+  // Server-verified persistent HttpOnly cookie session state
+  const [adminUser, setAdminUser] = useState<AdminUserSession | null>(null);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [adminStatus, setAdminStatus] = useState<AdminStatusResponse | null>(null);
 
-  // First-Run Setup Form (shown only when no admin user exists & ADMIN_BOOTSTRAP_PASSWORD is unset)
-  const [setupUsername, setSetupUsername] = useState('');
-  const [setupPassword, setSetupPassword] = useState('');
-  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
-  const [setupError, setSetupError] = useState<string | null>(null);
-  const [isSettingUp, setIsSettingUp] = useState(false);
-
-  // Login Form
+  // Login & First-Run Setup Form (Username + Password)
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [setupUsername, setSetupUsername] = useState('admin');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -100,7 +91,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [statistics, setStatistics] = useState<AdminStatistics | null>(null);
-  const [storageMode, setStorageMode] = useState<'supabase' | 'memory'>('memory');
+  const [storageMode, setStorageMode] = useState<'supabase' | 'unconfigured'>('unconfigured');
 
   // Supabase Integration & Migration state
   const [supabaseTesting, setSupabaseTesting] = useState(false);
@@ -109,7 +100,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     latencyMs: number;
     message: string;
     hasTables: boolean;
-    storageMode?: 'supabase' | 'memory';
+    storageMode?: 'supabase' | 'unconfigured';
   } | null>(null);
   const [copiedMigrationSql, setCopiedMigrationSql] = useState(false);
   const [copiedEnvTemplate, setCopiedEnvTemplate] = useState(false);
@@ -182,10 +173,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     }
   }, []);
 
-  useEffect(() => {
-    refreshAdminStatus();
-  }, [refreshAdminStatus]);
-
   const reloadDashboardData = useCallback(async () => {
     try {
       const data = await StoreService.adminGetDashboardAsync();
@@ -196,112 +183,122 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setStatistics(data.statistics);
       setStorageMode(data.storageMode);
     } catch (err: any) {
-      showNotification('error', err?.message || 'Failed to load dashboard data from server.');
+      showNotification('error', err?.message || 'Failed to load dashboard data from Supabase.');
     }
   }, [showNotification]);
 
-  // Verify session when token changes
+  // Restore persistent server session across page refreshes
   useEffect(() => {
-    if (!token) return;
     let active = true;
-    StoreService.verifyAdminSessionAsync(token).then((sess) => {
-      if (!active) return;
-      if (sess.valid && sess.user) {
-        setAdminUser(sess.user);
-        reloadDashboardData();
-      } else {
-        StoreService.adminLogout();
-        setToken(null);
-        setAdminUser(null);
+
+    (async () => {
+      try {
+        const [status, sess] = await Promise.all([
+          StoreService.adminGetStatus(),
+          StoreService.verifyAdminSessionAsync(),
+        ]);
+        if (!active) return;
+        setAdminStatus(status);
+        setStorageMode(status.storageMode);
+        if (sess.valid && sess.user) {
+          setAdminUser(sess.user);
+          await reloadDashboardData();
+        } else {
+          setAdminUser(null);
+        }
+      } finally {
+        if (active) setIsCheckingSession(false);
       }
-    });
+    })();
+
     return () => {
       active = false;
     };
-  }, [token, reloadDashboardData]);
-
-  const handleInitialSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSetupError(null);
-    const cleanUser = setupUsername.trim();
-    const cleanPass = setupPassword.trim();
-
-    if (cleanUser.length < 3) {
-      setSetupError('Administrator ID must be at least 3 characters.');
-      return;
-    }
-    if (cleanPass.length < 8) {
-      setSetupError('Password must be at least 8 characters long.');
-      return;
-    }
-    if (cleanPass !== setupConfirmPassword.trim()) {
-      setSetupError('Passwords do not match.');
-      return;
-    }
-
-    setIsSettingUp(true);
-    try {
-      const res = await StoreService.adminSetup(cleanUser, cleanPass);
-      if (!res.success || !res.token || !res.user) {
-        setSetupError(res.error || 'Failed to initialize administrator account.');
-        return;
-      }
-      setToken(res.token);
-      setAdminUser(res.user);
-      setSetupPassword('');
-      setSetupConfirmPassword('');
-      await refreshAdminStatus();
-    } finally {
-      setIsSettingUp(false);
-    }
-  };
+  }, [reloadDashboardData]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     setIsLoggingIn(true);
 
-    const cleanUser = loginUsername.trim();
-    const cleanPass = loginPassword.trim();
+    const cleanUsername = loginUsername.trim();
+    const cleanPass = loginPassword;
 
-    if (!cleanUser || !cleanPass) {
+    if (!cleanUsername || !cleanPass) {
       setLoginError('Please enter both Administrator ID and Password.');
       setIsLoggingIn(false);
       return;
     }
 
     try {
-      const res = await StoreService.adminLoginAsync(cleanUser, cleanPass);
-      if (res.needsSetup) {
-        await refreshAdminStatus();
-      }
-      if (!res.success || !res.token || !res.user) {
+      const res = await StoreService.adminLoginAsync(cleanUsername, cleanPass);
+      if (!res.success || !res.user) {
         setLoginError(
           res.error || 'Invalid administrator credentials. Please check your ID and Password.'
         );
         return;
       }
 
-      setToken(res.token);
       setAdminUser(res.user);
       setLoginPassword('');
+      await reloadDashboardData();
     } finally {
       setIsLoggingIn(false);
     }
   };
 
-  const handleLogout = () => {
-    StoreService.adminLogout();
-    setToken(null);
+  const handleInitialSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+
+    const cleanUsername = setupUsername.trim();
+    if (cleanUsername.length < 3) {
+      setLoginError('Administrator ID must be at least 3 characters.');
+      return;
+    }
+    if (setupPassword.length < 8) {
+      setLoginError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (setupPassword !== setupConfirmPassword) {
+      setLoginError('Passwords do not match.');
+      return;
+    }
+
+    setIsLoggingIn(true);
+    try {
+      const res = await StoreService.adminSetupAsync(cleanUsername, setupPassword);
+      if (!res.success || !res.user) {
+        setLoginError(res.error || 'Unable to create administrator account.');
+        return;
+      }
+
+      setAdminUser(res.user);
+      setSetupPassword('');
+      setSetupConfirmPassword('');
+      await refreshAdminStatus();
+      await reloadDashboardData();
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await StoreService.adminLogoutAsync();
     setAdminUser(null);
+    setSettings(null);
+    setCategories([]);
+    setProducts([]);
+    setOrders([]);
+    setStatistics(null);
   };
 
   const handleExitToStorefront = () => {
-    handleLogout();
+    // Keep persistent session cookie intact across navigation & refreshes
     onExitAdmin();
   };
 
-  // Upload helper -> streams to /api/admin/upload (Supabase Storage when configured)
+  // Upload helper -> uploads directly to Supabase Storage ('fashion-assets')
   const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     onUploaded: (url: string) => void,
@@ -324,62 +321,84 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     try {
       const res = await StoreService.adminUploadImageAsync(file, folder);
       onUploaded(res.url);
-      showNotification(
-        'success',
-        res.storage === 'supabase-storage'
-          ? 'Image uploaded to Supabase Cloud Storage.'
-          : 'Image uploaded successfully.'
-      );
+      showNotification('success', 'Image uploaded to Supabase Cloud Storage.');
     } catch (err: any) {
       showNotification('error', err?.message || 'Image upload failed.');
     }
   };
 
-  // Password Change
+  // Administrator Username & Password Change
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [newUsername, setNewUsername] = useState('');
   const [passwordFormError, setPasswordFormError] = useState<string | null>(null);
+  const [isUpdatingCredentials, setIsUpdatingCredentials] = useState(false);
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordFormError(null);
-    if (newPassword.length < 8) {
+
+    const trimmedName = newUsername.trim();
+    const trimmedNewPass = newPassword.trim();
+
+    if (!currentPassword) {
+      setPasswordFormError('Current password is required to verify this change.');
+      return;
+    }
+    if (!trimmedNewPass && !trimmedName) {
+      setPasswordFormError('Enter a new username, a new password, or both.');
+      return;
+    }
+    if (trimmedName && trimmedName.length < 3) {
+      setPasswordFormError('Administrator username must be at least 3 characters.');
+      return;
+    }
+    if (trimmedNewPass && trimmedNewPass.length < 8) {
       setPasswordFormError('New password must be at least 8 characters long.');
       return;
     }
-    if (newPassword !== confirmNewPassword) {
+    if (trimmedNewPass && newPassword !== confirmNewPassword) {
       setPasswordFormError('Passwords do not match.');
       return;
     }
 
-    const res = await StoreService.adminChangePasswordAsync(
-      currentPassword,
-      newPassword,
-      newUsername.trim() || undefined
-    );
-    if (!res.success) {
-      setPasswordFormError(res.error || 'Failed to update credentials.');
-      return;
-    }
+    setIsUpdatingCredentials(true);
+    try {
+      const res = await StoreService.adminChangePasswordAsync(
+        currentPassword,
+        trimmedNewPass || undefined,
+        trimmedName || undefined
+      );
+      if (!res.success) {
+        setPasswordFormError(res.error || 'Failed to update credentials.');
+        return;
+      }
 
-    if (res.token) {
-      setToken(res.token);
+      if (res.user) {
+        setAdminUser(res.user);
+      } else {
+        setAdminUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                username: trimmedName || prev.username,
+                mustChangePassword: false,
+              }
+            : null
+        );
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setNewUsername('');
+      showNotification(
+        'success',
+        'Administrator credentials saved to Supabase across all devices.'
+      );
+    } finally {
+      setIsUpdatingCredentials(false);
     }
-    setAdminUser((prev) =>
-      prev
-        ? {
-            ...prev,
-            username: newUsername.trim() || prev.username,
-            mustChangePassword: false,
-          }
-        : null
-    );
-    setCurrentPassword('');
-    setNewPassword('');
-    setConfirmNewPassword('');
-    showNotification('success', 'Administrator credentials updated and secured.');
   };
 
   // Product CRUD
@@ -625,9 +644,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     }
   };
 
-  // RENDER: LOGIN OR FIRST-RUN SETUP SCREEN
-  if (!token || !adminUser) {
-    const showInitialSetup = Boolean(adminStatus?.needsSetup);
+  // RENDER: LOADING OR USERNAME / PASSWORD LOGIN SCREEN
+  if (isCheckingSession) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center px-4 py-12">
+        <div className="flex items-center gap-3 text-xs text-slate-300">
+          <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+          <span>Verifying administrator session...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!adminUser) {
+    const showInitialSetup = adminStatus?.needsSetup === true;
+    const missingSetup =
+      adminStatus && (!adminStatus.supabaseConfigured || !adminStatus.hasTables || Boolean(adminStatus.connectionError));
 
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center px-4 py-12">
@@ -655,159 +687,163 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </button>
           </div>
 
+          {missingSetup && (
+            <div
+              role="status"
+              className="p-3.5 bg-amber-950/70 border border-amber-800 text-xs text-amber-200 space-y-1.5"
+            >
+              <div className="flex items-center gap-2 font-semibold text-amber-100">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Supabase Setup Attention</span>
+              </div>
+              <p className="leading-relaxed">
+                {adminStatus.connectionError ||
+                  'Ensure SUPABASE_URL / VITE_SUPABASE_URL and keys are set and database migrations have been run in Supabase SQL Editor.'}
+              </p>
+            </div>
+          )}
+
+          {loginError && (
+            <div
+              role="alert"
+              className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{loginError}</span>
+            </div>
+          )}
+
           {showInitialSetup ? (
-            <>
+            <form onSubmit={handleInitialSetup} className="space-y-4">
               <p className="text-xs text-slate-300 leading-relaxed">
-                No administrator account exists yet. Create your Administrator ID and a strong password (8+ characters) to secure this store.
+                No administrator account exists in the database yet. Create your initial admin ID and password (minimum 8 characters) to secure the portal.
               </p>
 
-              {setupError && (
-                <div
-                  role="alert"
-                  className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
+              <div>
+                <label
+                  htmlFor="admin-setup-username"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
                 >
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                  <span>{setupError}</span>
-                </div>
-              )}
+                  Administrator ID / Username
+                </label>
+                <input
+                  id="admin-setup-username"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={setupUsername}
+                  onChange={(e) => setSetupUsername(e.target.value)}
+                  placeholder="Choose Administrator ID"
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                />
+              </div>
 
-              <form onSubmit={handleInitialSetup} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="admin-setup-username"
-                    className="block text-xs font-medium text-slate-300 mb-1.5"
-                  >
-                    Administrator ID / Username
-                  </label>
-                  <input
-                    id="admin-setup-username"
-                    type="text"
-                    required
-                    autoComplete="username"
-                    value={setupUsername}
-                    onChange={(e) => setSetupUsername(e.target.value)}
-                    placeholder="Choose Administrator ID"
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="admin-setup-password"
-                    className="block text-xs font-medium text-slate-300 mb-1.5"
-                  >
-                    Password (8+ characters)
-                  </label>
-                  <input
-                    id="admin-setup-password"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="new-password"
-                    value={setupPassword}
-                    onChange={(e) => setSetupPassword(e.target.value)}
-                    placeholder="Create strong password"
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="admin-setup-confirm"
-                    className="block text-xs font-medium text-slate-300 mb-1.5"
-                  >
-                    Confirm Password
-                  </label>
-                  <input
-                    id="admin-setup-confirm"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="new-password"
-                    value={setupConfirmPassword}
-                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
-                    placeholder="Repeat password"
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={isSettingUp}
-                  className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
+              <div>
+                <label
+                  htmlFor="admin-setup-password"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
                 >
-                  {isSettingUp ? 'Creating Administrator...' : 'Create Administrator & Enter Console'}
-                </button>
-              </form>
-            </>
+                  Password (8+ characters)
+                </label>
+                <input
+                  id="admin-setup-password"
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={setupPassword}
+                  onChange={(e) => setSetupPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-setup-confirm"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Confirm Password
+                </label>
+                <input
+                  id="admin-setup-confirm"
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={setupConfirmPassword}
+                  onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isLoggingIn}
+                className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
+              >
+                {isLoggingIn ? 'Creating Account...' : 'Create Administrator & Sign In'}
+              </button>
+            </form>
           ) : (
-            <>
-              {loginError && (
-                <div
-                  role="alert"
-                  className="p-3.5 bg-red-950/70 border border-red-800 text-xs text-red-200 flex items-center gap-2"
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="admin-username-input"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
                 >
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                  <span>{loginError}</span>
-                </div>
-              )}
+                  Administrator ID / Username
+                </label>
+                <input
+                  id="admin-username-input"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={loginUsername}
+                  onChange={(e) => setLoginUsername(e.target.value)}
+                  placeholder="Enter Administrator ID"
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                />
+              </div>
 
-              <form onSubmit={handleLogin} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="admin-username-input"
-                    className="block text-xs font-medium text-slate-300 mb-1.5"
-                  >
-                    Administrator ID / Username
-                  </label>
+              <div>
+                <label
+                  htmlFor="admin-password-input"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
                   <input
-                    id="admin-username-input"
-                    type="text"
+                    id="admin-password-input"
+                    type={showPassword ? 'text' : 'password'}
                     required
-                    autoComplete="username"
-                    value={loginUsername}
-                    onChange={(e) => setLoginUsername(e.target.value)}
-                    placeholder="Enter Administrator ID"
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
+                    autoComplete="current-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
                   />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="admin-password-input"
-                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((p) => !p)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
                   >
-                    Password
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="admin-password-input"
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="current-password"
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-slate-950 border border-slate-700 text-white focus:border-amber-400 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((p) => !p)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
+              </div>
 
-                <button
-                  type="submit"
-                  disabled={isLoggingIn}
-                  className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
-                >
-                  {isLoggingIn ? 'Verifying Credentials...' : 'Sign In to Management Console'}
-                </button>
-              </form>
-            </>
+              <button
+                type="submit"
+                disabled={isLoggingIn}
+                className="w-full py-3 px-4 bg-white text-slate-950 text-xs font-semibold tracking-wide hover:bg-slate-200 transition-colors disabled:opacity-50"
+              >
+                {isLoggingIn ? 'Signing In...' : 'Sign In to Management Console'}
+              </button>
+            </form>
           )}
 
           <div className="pt-2 border-t border-slate-800 flex items-center justify-center text-center text-[11px] text-slate-400">
@@ -920,7 +956,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
         <div className="p-4 border-t border-slate-800 space-y-2">
           <div className="px-2 py-1 text-xs text-slate-400">
-            User: <strong className="text-white">{adminUser.username}</strong>
+            <span className="block truncate">
+              User: <strong className="text-white">{adminUser.username}</strong>
+            </span>
           </div>
           <button
             type="button"
@@ -2939,7 +2977,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <span>Supabase Database & Cloud Storage Integration</span>
                     </h1>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Connect your FashionFlow Pro store to Supabase PostgreSQL, Row Level Security, and Storage buckets.
+                      Connect your FashionFlow Pro store to Supabase PostgreSQL, Supabase Auth, Row Level Security, and Storage buckets.
                     </p>
                   </div>
 
@@ -2954,8 +2992,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <span className={`w-2 h-2 rounded-full ${storageMode === 'supabase' ? 'bg-emerald-600' : 'bg-amber-500'}`} />
                       <span>
                         {storageMode === 'supabase'
-                          ? 'Shared Supabase Active'
-                          : 'Server Preview Mode (Add Secrets)'}
+                          ? 'Supabase Live Sync'
+                          : 'Configuration Needed'}
                       </span>
                     </span>
 
@@ -3017,17 +3055,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-2">
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 1</span>
-                    <h3 className="text-xs font-bold text-slate-900">Create Project</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Run Migrations 003–005</h3>
                     <p className="text-[11px] text-slate-600">
-                      Sign in to <a href="https://supabase.com" target="_blank" rel="noopener noreferrer" className="underline text-slate-900 font-medium">supabase.com</a> and create a new database project.
+                      Run <code className="bg-slate-200 px-1 text-[10px]">003</code>, <code className="bg-slate-200 px-1 text-[10px]">004</code>, and <code className="bg-slate-200 px-1 text-[10px]">005_restore_username_auth.sql</code> in Supabase SQL Editor.
                     </p>
                   </div>
 
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 2</span>
-                    <h3 className="text-xs font-bold text-slate-900">Run Migration 003</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Username &amp; Password Auth</h3>
                     <p className="text-[11px] text-slate-600">
-                      Run <code className="bg-slate-200 px-1 text-[10px]">supabase/migrations/003_sync_existing_tables_and_rls.sql</code> in SQL Editor to add missing tables/columns and RLS.
+                      Existing <code className="bg-slate-200 px-1 text-[10px]">public.admin_users</code> accounts sign in directly with username &amp; password across all devices.
                     </p>
                   </div>
 
@@ -3035,15 +3073,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 3</span>
                     <h3 className="text-xs font-bold text-slate-900">Storage Bucket</h3>
                     <p className="text-[11px] text-slate-600">
-                      Migration verifies public bucket <code className="bg-slate-200 px-1 text-[10px]">fashion-assets</code> with admin/server-only uploads.
+                      Public bucket <code className="bg-slate-200 px-1 text-[10px]">fashion-assets</code> stores uploaded product &amp; banner images with admin-only upload RLS.
                     </p>
                   </div>
 
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 4</span>
-                    <h3 className="text-xs font-bold text-slate-900">Build Vars & Secrets</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Build Vars &amp; Secrets</h3>
                     <p className="text-[11px] text-slate-600">
-                      Set <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_*</code> in Cloudflare Build Variables, and <code className="bg-slate-200 px-1 text-[10px]">SUPABASE_SECRET_KEY</code> + <code className="bg-slate-200 px-1 text-[10px]">ADMIN_SESSION_SECRET</code> in Worker Secrets.
+                      Set <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_URL</code> + <code className="bg-slate-200 px-1 text-[10px]">VITE_SUPABASE_PUBLISHABLE_KEY</code> in Cloudflare Build Variables (plus Worker runtime env vars).
                     </p>
                   </div>
                 </div>
@@ -3053,15 +3091,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="bg-white border border-slate-200 p-6 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Build Variables & Worker Secrets</h2>
+                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Build Variables &amp; Worker Runtime Env</h2>
                     <p className="text-xs text-slate-500">
-                      Pass public VITE_* variables during Vite builds; keep secret keys exclusively in Cloudflare Worker Runtime Secrets.
+                      Pass public VITE_* variables during Vite builds; keep secret/service_role keys strictly in Worker Runtime Secrets.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      const template = `# Vite Build Variables (Public)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Cloudflare Worker Runtime Secrets (Encrypted Server-Only)\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_SECRET_KEY="YOUR_SECRET_OR_SERVICE_ROLE_KEY"\nADMIN_SESSION_SECRET="REPLACE_WITH_64_CHAR_RANDOM_SECRET"`;
+                      const template = `# Vite Build Variables (Public)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Cloudflare Worker Runtime Variables\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n# Optional Encrypted Secrets (Server-Only)\nSUPABASE_SERVICE_ROLE_KEY="YOUR_SERVICE_ROLE_OR_SECRET_KEY"\nADMIN_SESSION_SECRET="YOUR_RANDOM_32_CHAR_SESSION_SECRET"`;
                       navigator.clipboard?.writeText(template);
                       setCopiedEnvTemplate(true);
                       setTimeout(() => setCopiedEnvTemplate(false), 2000);
@@ -3069,19 +3107,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-medium border border-slate-300"
                   >
                     {copiedEnvTemplate ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedEnvTemplate ? 'Copied to Clipboard' : 'Copy Secrets Template'}</span>
+                    <span>{copiedEnvTemplate ? 'Copied to Clipboard' : 'Copy Env Template'}</span>
                   </button>
                 </div>
 
                 <pre className="p-4 bg-slate-950 text-emerald-400 font-mono-tabular text-xs overflow-x-auto">
-{`# Vite Build Variables (Public - Cloudflare Build Configuration & .env)
+{`# Vite Build Variables (Public - Cloudflare Build Variables & .env)
 VITE_SUPABASE_URL="https://your-project.supabase.co"
 VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
 
-# Server / Cloudflare Worker Encrypted Secrets (Never expose in VITE_*)
+# Cloudflare Worker Runtime Variables
 SUPABASE_URL="https://your-project.supabase.co"
-SUPABASE_SECRET_KEY="your-server-only-secret-or-service-role-key"
-ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
+SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
+# Optional Encrypted Worker Secrets (Never expose in VITE_*)
+SUPABASE_SERVICE_ROLE_KEY="your-server-only-secret-or-service-role-key"
+ADMIN_SESSION_SECRET="your-random-32-char-session-secret"`}
                 </pre>
               </div>
 
@@ -3090,17 +3130,17 @@ ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
-                      Complete SQL Migration & Security Policies (003)
+                      SQL Migrations &amp; RLS Policies (003, 004 &amp; 005)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Creates missing tables/columns without altering existing data, enables strict RLS policies, configures <code className="bg-slate-100 px-1 font-mono-tabular">fashion-assets</code> Storage, and installs <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code>.
+                      Preserves existing <code className="bg-slate-100 px-1 font-mono-tabular">public.admin_users</code> username/password login, enables <code className="bg-slate-100 px-1 font-mono-tabular">public.is_admin()</code>, strict RLS policies, <code className="bg-slate-100 px-1 font-mono-tabular">fashion-assets</code> storage rules, and atomic <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code>.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        const sqlSnippet = `-- Run /supabase/migrations/003_sync_existing_tables_and_rls.sql in Supabase SQL Editor.`;
+                        const sqlSnippet = `-- Run 003_sync_existing_tables_and_rls.sql, 004_supabase_auth_and_rls_hardening.sql, and 005_restore_username_auth.sql in Supabase SQL Editor.`;
                         navigator.clipboard?.writeText(sqlSnippet);
                         setCopiedMigrationSql(true);
                         setTimeout(() => setCopiedMigrationSql(false), 2000);
@@ -3108,16 +3148,17 @@ ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
                       className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold whitespace-nowrap shrink-0"
                     >
                       {copiedMigrationSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedMigrationSql ? 'Copied Note!' : 'Copy Migration Path'}</span>
+                      <span>{copiedMigrationSql ? 'Copied Note!' : 'Copy Migration Note'}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="max-h-72 overflow-y-auto bg-slate-950 p-4 border border-slate-800 text-[11px] font-mono-tabular text-slate-300 space-y-1">
-                  <p className="text-slate-500">-- Files in repository:</p>
-                  <p className="text-emerald-400">supabase/migrations/001_initial_schema.sql</p>
-                  <p className="text-emerald-400">supabase/migrations/002_production_security_and_delivery.sql</p>
-                  <p className="text-amber-300">-- Includes strict RLS locking down admin_users, customer order PII, and service_role RPC execution.</p>
+                  <p className="text-slate-500">-- Migration files in repository:</p>
+                  <p className="text-emerald-400">supabase/migrations/003_sync_existing_tables_and_rls.sql</p>
+                  <p className="text-emerald-400">supabase/migrations/004_supabase_auth_and_rls_hardening.sql</p>
+                  <p className="text-emerald-400">supabase/migrations/005_restore_username_auth.sql</p>
+                  <p className="text-amber-300">-- Restores secure username/password login via server-verified sessions without deleting or altering existing admin accounts.</p>
                 </div>
               </div>
 
@@ -3135,15 +3176,10 @@ ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
                       type="button"
                       onClick={async () => {
                         try {
-                          const res = await StoreService.adminSeedDefaultsAsync();
+                          await StoreService.adminSeedDefaultsAsync();
                           await reloadDashboardData();
                           onStoreUpdated();
-                          showNotification(
-                            'success',
-                            res.storageMode === 'supabase'
-                              ? 'Default catalog synced to Supabase.'
-                              : 'Server memory catalog verified.'
-                          );
+                          showNotification('success', 'Default catalog synced to Supabase.');
                         } catch (err: any) {
                           showNotification('error', err?.message || 'Failed to sync catalog.');
                         }
@@ -3201,7 +3237,7 @@ ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
               <div className="lg:col-span-6 bg-white border border-slate-200 p-6 space-y-4">
                 <h2 className="text-base font-bold text-slate-900">Change Administrator Password</h2>
                 <p className="text-xs text-slate-500">
-                  Must be at least 8 characters and distinct from the temporary default password.
+                  Update your administrator username or password securely in Supabase PostgreSQL so changes apply immediately across all devices.
                 </p>
 
                 {passwordFormError && (
@@ -3234,45 +3270,51 @@ ADMIN_SESSION_SECRET="replace-with-64-char-random-secret"`}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (8+ characters) *</label>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (Optional, 8+ characters)</label>
                     <input
                       type="password"
-                      required
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Leave blank to keep current password"
                       className="w-full px-3 py-2 text-xs border border-slate-300"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password *</label>
-                    <input
-                      type="password"
-                      required
-                      value={confirmNewPassword}
-                      onChange={(e) => setConfirmNewPassword(e.target.value)}
-                      className="w-full px-3 py-2 text-xs border border-slate-300"
-                    />
-                  </div>
+                  {newPassword.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password *</label>
+                      <input
+                        type="password"
+                        required
+                        value={confirmNewPassword}
+                        onChange={(e) => setConfirmNewPassword(e.target.value)}
+                        className="w-full px-3 py-2 text-xs border border-slate-300"
+                      />
+                    </div>
+                  )}
 
-                  <button type="submit" className="px-6 py-2.5 text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800">
-                    Save New Password
+                  <button
+                    type="submit"
+                    disabled={isUpdatingCredentials}
+                    className="px-6 py-2.5 text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {isUpdatingCredentials ? 'Saving Credentials...' : 'Save New Password'}
                   </button>
                 </form>
               </div>
 
               <div className="lg:col-span-6 bg-white border border-slate-200 p-6 space-y-4">
-                <h2 className="text-base font-bold text-slate-900">Database & Deployment Architecture</h2>
+                <h2 className="text-base font-bold text-slate-900">Database &amp; Auth Security Architecture</h2>
                 <div className="space-y-3 text-xs text-slate-600">
                   <div className="p-3.5 bg-slate-50 border border-slate-200 space-y-1">
-                    <p className="font-semibold text-slate-900">Persistent Storage & Inventory Validation</p>
+                    <p className="font-semibold text-slate-900">Server-Verified Username &amp; Password Auth</p>
                     <p>
-                      All products, categories, website settings, and customer orders are stored persistently in the database. Buy Now and Cart checkouts validate stock in real-time, deducting inventory atomically upon order confirmation.
+                      Administrator credentials are verified strictly on the server against hashed entries in <code className="bg-slate-200 px-1 font-mono-tabular">public.admin_users</code> with <code className="bg-slate-200 px-1 font-mono-tabular">HttpOnly</code> session cookies. No plaintext passwords or admin keys are exposed in browser storage.
                     </p>
                   </div>
                   <div className="p-3.5 bg-slate-50 border border-slate-200 space-y-1">
-                    <p className="font-semibold text-slate-900">Supabase SQL Migration Ready</p>
+                    <p className="font-semibold text-slate-900">Persistent Cross-Device Data</p>
                     <p>
-                      The database schema, RLS policies, transactional PL/pgSQL function (`create_verified_order`), and storage bucket configurations are included in `supabase/migrations/001_initial_schema.sql` and `DEPLOYMENT_AND_SUPABASE.md`.
+                      Products, categories, website settings, hero banners, images (<code className="bg-slate-200 px-1 font-mono-tabular">fashion-assets</code>), customer profiles, and orders are persisted solely in shared Supabase PostgreSQL &amp; Storage.
                     </p>
                   </div>
                 </div>

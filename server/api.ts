@@ -1,14 +1,16 @@
 import type {
-  AdminStatistics,
   CartItem,
   Category,
   Order,
-  OrderItem,
   OrderStatus,
   Product,
   WebsiteSettings,
 } from '../src/types';
 import {
+  buildCategoryDbPayload,
+  buildProductDbPayload,
+  buildSettingsDbPayload,
+  computeStatistics,
   createInitialStore,
   HERO_IMAGE,
   IMG_MENS_COAT,
@@ -16,10 +18,10 @@ import {
   mapSupabaseOrderRow,
   mapSupabaseProductRow,
   mapSupabaseSettingsRow,
-  normalizeImageUrl,
+  maskCustomerName,
   sanitizeImageUrl,
   sanitizeLinkUrl,
-  type StoredDatabase,
+  validateCartAgainstCatalog,
 } from './defaults';
 
 export type EnvRecord = Record<string, string | undefined>;
@@ -27,13 +29,15 @@ export type EnvRecord = Record<string, string | undefined>;
 interface ResolvedConfig {
   supabaseUrl: string;
   supabaseUrlError: string;
+  supabaseUrlRepaired: boolean;
+  serviceKeyMismatch: boolean;
   supabaseAnonKey: string;
   supabaseServiceKey: string;
-  supabaseConfigured: boolean;
+  supabasePublicReady: boolean;
+  supabaseServerReady: boolean;
   bootstrapUsername: string;
   bootstrapPassword: string;
   sessionSecret: string;
-  ephemeralSecret: boolean;
 }
 
 const VALID_ORDER_STATUSES: OrderStatus[] = [
@@ -45,6 +49,9 @@ const VALID_ORDER_STATUSES: OrderStatus[] = [
   'Cancelled',
 ];
 
+const ADMIN_SESSION_COOKIE_NAME = 'ffp_admin_session';
+const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+
 const NO_CACHE_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json; charset=utf-8',
   'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
@@ -52,17 +59,6 @@ const NO_CACHE_HEADERS: Record<string, string> = {
   Pragma: 'no-cache',
   'X-Content-Type-Options': 'nosniff',
 };
-
-// Shared in-memory store used when Supabase credentials are not configured (e.g. local preview)
-let memoryStore: StoredDatabase | null = null;
-let ephemeralSessionSecret: string | null = null;
-
-function getMemoryStore(): StoredDatabase {
-  if (!memoryStore) {
-    memoryStore = createInitialStore();
-  }
-  return memoryStore;
-}
 
 function isPlaceholder(value: string): boolean {
   const lower = value.trim().toLowerCase();
@@ -79,15 +75,6 @@ function isPlaceholder(value: string): boolean {
   );
 }
 
-function getEphemeralSecret(): string {
-  if (!ephemeralSessionSecret) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    ephemeralSessionSecret = bytesToHex(bytes);
-  }
-  return ephemeralSessionSecret;
-}
-
 function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
   if (
@@ -99,6 +86,34 @@ function cleanEnvValue(raw: string | undefined): string {
   return trimmed;
 }
 
+function pickFirstRealEnv(values: (string | undefined)[]): string {
+  for (const val of values) {
+    const cleaned = cleanEnvValue(val);
+    if (cleaned && !isPlaceholder(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
+}
+
+function normalizeAndRepairSupabaseUrl(raw: string): { url: string; repaired: boolean } {
+  const cleaned = raw.replace(/\/+$/, '').replace(/\.+$/, '').trim();
+  if (!cleaned) return { url: '', repaired: false };
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.hostname.toLowerCase().endsWith('.supabase')) {
+      parsed.hostname = `${parsed.hostname}.co`;
+      return {
+        url: parsed.toString().replace(/\/+$/, ''),
+        repaired: true,
+      };
+    }
+  } catch {
+    // leave invalid URL as-is to report clear validation error
+  }
+  return { url: cleaned, repaired: false };
+}
+
 function isValidPublicHostname(hostname: string): boolean {
   if (!hostname || hostname.startsWith('.') || hostname.endsWith('.')) return false;
   if (hostname.toLowerCase().endsWith('.supabase')) return false;
@@ -106,27 +121,49 @@ function isValidPublicHostname(hostname: string): boolean {
   return labels.length >= 2 && labels.every((lbl) => lbl.length > 0);
 }
 
-function buildSupabaseAuthHeaders(key: string): Record<string, string> {
-  if (key.startsWith('sb_secret_') || key.startsWith('sb_publishable_')) {
-    return { apikey: key };
+const invalidServiceKeyCache = new Set<string>();
+
+function extractProjectRefFromUrl(supabaseUrl: string): string {
+  try {
+    const host = new URL(supabaseUrl).hostname.toLowerCase();
+    const parts = host.split('.');
+    if (parts.length >= 3 && parts[1] === 'supabase' && parts[2] === 'co') {
+      return parts[0];
+    }
+  } catch {
+    // ignore
   }
-  return {
-    apikey: key,
-    Authorization: `Bearer ${key}`,
+  return '';
+}
+
+function extractProjectRefFromJwt(token: string): string {
+  const parts = token.split('.');
+  if (parts.length !== 3) return '';
+  try {
+    const payloadB64 = parts[1];
+    const padded = payloadB64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((payloadB64.length + 3) % 4);
+    const decoded = JSON.parse(atob(padded)) as { ref?: unknown };
+    return typeof decoded?.ref === 'string' ? decoded.ref.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+function buildSupabaseHeaders(apiKey: string, bearerToken?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: apiKey,
   };
+  if (bearerToken) {
+    headers['Authorization'] = `Bearer ${bearerToken}`;
+  } else if (!apiKey.startsWith('sb_secret_') && !apiKey.startsWith('sb_publishable_')) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  return headers;
 }
 
 function resolveConfig(env: EnvRecord): ResolvedConfig {
-  const rawUrl = cleanEnvValue(env.SUPABASE_URL || env.VITE_SUPABASE_URL)
-    .replace(/\/+$/, '')
-    .replace(/\.+$/, '');
-  const rawAnon = cleanEnvValue(
-    env.VITE_SUPABASE_PUBLISHABLE_KEY || env.VITE_SUPABASE_ANON_KEY || env.SUPABASE_PUBLISHABLE_KEY
-  );
-  const rawService = cleanEnvValue(env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY);
-  const rawBootUser = cleanEnvValue(env.ADMIN_BOOTSTRAP_USERNAME);
-  const rawBootPass = cleanEnvValue(env.ADMIN_BOOTSTRAP_PASSWORD);
-  const rawSessionSecret = cleanEnvValue(env.ADMIN_SESSION_SECRET);
+  const rawUrlInput = pickFirstRealEnv([env.SUPABASE_URL, env.VITE_SUPABASE_URL]);
+  const { url: rawUrl, repaired: supabaseUrlRepaired } = normalizeAndRepairSupabaseUrl(rawUrlInput);
 
   let validUrl = false;
   let urlError = '';
@@ -136,7 +173,7 @@ function resolveConfig(env: EnvRecord): ResolvedConfig {
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         urlError = 'Supabase URL must start with https://';
       } else if (!isValidPublicHostname(parsed.hostname)) {
-        urlError = `Invalid Supabase hostname "${parsed.hostname}" (check for missing ".co" suffix, e.g. https://<project-ref>.supabase.co).`;
+        urlError = `Invalid Supabase hostname "${parsed.hostname}" (expected https://<project-ref>.supabase.co).`;
       } else {
         validUrl = true;
       }
@@ -145,190 +182,376 @@ function resolveConfig(env: EnvRecord): ResolvedConfig {
     }
   }
 
-  const validService = Boolean(rawService && !isPlaceholder(rawService) && rawService.length >= 20);
-  const validBootPass = Boolean(rawBootPass && !isPlaceholder(rawBootPass) && rawBootPass.length >= 8);
-  const hasSessionSecret = Boolean(rawSessionSecret && !isPlaceholder(rawSessionSecret) && rawSessionSecret.length >= 16);
+  const targetRef = validUrl ? extractProjectRefFromUrl(rawUrl) : '';
+
+  const rawAnonCandidates = [
+    env.VITE_SUPABASE_PUBLISHABLE_KEY,
+    env.VITE_SUPABASE_ANON_KEY,
+    env.SUPABASE_PUBLISHABLE_KEY,
+    env.SUPABASE_ANON_KEY,
+  ];
+  let rawAnon = '';
+  for (const cand of rawAnonCandidates) {
+    const cleaned = cleanEnvValue(cand);
+    if (!cleaned || isPlaceholder(cleaned) || cleaned.startsWith('sb_secret_') || cleaned.length < 20) {
+      continue;
+    }
+    const jwtRef = extractProjectRefFromJwt(cleaned);
+    if (targetRef && jwtRef && jwtRef !== targetRef) {
+      continue;
+    }
+    rawAnon = cleaned;
+    break;
+  }
+
+  let rawService = pickFirstRealEnv([env.SUPABASE_SERVICE_ROLE_KEY, env.SUPABASE_SECRET_KEY]);
+  let serviceKeyMismatch = false;
+  if (rawService) {
+    const svcJwtRef = extractProjectRefFromJwt(rawService);
+    if (targetRef && svcJwtRef && svcJwtRef !== targetRef) {
+      rawService = '';
+      serviceKeyMismatch = true;
+    } else if (validUrl && invalidServiceKeyCache.has(`${rawUrl}::${rawService}`)) {
+      rawService = '';
+      serviceKeyMismatch = true;
+    }
+  }
+
+  const validAnon = Boolean(rawAnon);
+  const validService = Boolean(rawService && rawService.length >= 20);
+
+  const rawBootUser = cleanEnvValue(env.ADMIN_BOOTSTRAP_USERNAME);
+  const rawBootPass = cleanEnvValue(env.ADMIN_BOOTSTRAP_PASSWORD);
+  const rawSessionSecret = cleanEnvValue(env.ADMIN_SESSION_SECRET);
+
+  const bootstrapUsername = rawBootUser && !isPlaceholder(rawBootUser) ? rawBootUser : '';
+  const bootstrapPassword = rawBootPass && !isPlaceholder(rawBootPass) ? rawBootPass : '';
+  const sessionSecret =
+    rawSessionSecret && !isPlaceholder(rawSessionSecret) && rawSessionSecret.length >= 16
+      ? rawSessionSecret
+      : validService
+      ? `ffp-svc-hmac:${rawService}`
+      : '';
 
   return {
     supabaseUrl: validUrl ? rawUrl : '',
     supabaseUrlError: urlError,
-    supabaseAnonKey: !isPlaceholder(rawAnon) ? rawAnon : '',
+    supabaseUrlRepaired: validUrl && supabaseUrlRepaired,
+    serviceKeyMismatch,
+    supabaseAnonKey: validAnon ? rawAnon : '',
     supabaseServiceKey: validService ? rawService : '',
-    supabaseConfigured: validUrl && validService,
-    bootstrapUsername: rawBootUser && !isPlaceholder(rawBootUser) ? rawBootUser : 'admin',
-    bootstrapPassword: validBootPass ? rawBootPass : '',
-    sessionSecret: hasSessionSecret ? rawSessionSecret : getEphemeralSecret(),
-    ephemeralSecret: !hasSessionSecret,
+    supabasePublicReady: validUrl && validAnon,
+    supabaseServerReady: validUrl && (validService || validAnon),
+    bootstrapUsername,
+    bootstrapPassword,
+    sessionSecret,
   };
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
+  const headers = new Headers(NO_CACHE_HEADERS);
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: NO_CACHE_HEADERS,
+    headers,
   });
 }
 
+// ----------------------------------------------------------------------------
+// CRYPTOGRAPHY, PASSWORD HASHING & COOKIE SESSION HELPERS (WEBCRYPTO)
+// ----------------------------------------------------------------------------
 function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, '0');
-  }
-  return out;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.length % 2 === 0 ? hex : `0${hex}`;
+function hexToBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim().toLowerCase();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) return null;
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
 
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function fromBase64Url(input: string): Uint8Array {
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
-  const binary = atob(padded);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
-    diff |= a[i] ^ b[i];
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
 }
 
-async function hashPassword(password: string): Promise<string> {
+async function sha256Hex(input: string): Promise<string> {
+  const data = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function randomTokenHex(byteLen = 32): string {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+async function derivePbkdf2Hex(
+  password: string,
+  saltBytes: Uint8Array,
+  iterations: number
+): Promise<string> {
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const saltCopy = new Uint8Array(saltBytes.byteLength);
+  saltCopy.set(saltBytes);
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy.buffer,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+async function hashPasswordPbkdf2(password: string): Promise<string> {
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: salt.buffer as ArrayBuffer,
-      iterations: 100000,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    256
-  );
-  return `pbkdf2_sha256$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(derived))}`;
+  const saltHex = bytesToHex(salt);
+  const iterations = 100000;
+  const hashHex = await derivePbkdf2Hex(password, salt, iterations);
+  return `pbkdf2_sha256$${iterations}$${saltHex}$${hashHex}`;
 }
 
-async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
-  if (!storedHash || !storedHash.startsWith('pbkdf2_sha256$')) return false;
-  const parts = storedHash.split('$');
-  if (parts.length !== 3) return false;
-  const salt = hexToBytes(parts[1]);
-  const expected = hexToBytes(parts[2]);
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
+async function verifyPasswordPbkdf2(password: string, storedHash: string): Promise<boolean> {
+  if (!password || !storedHash) return false;
+
+  let iterations = 100000;
+  let saltStr = '';
+  let expectedHex = '';
+
+  const trimmed = storedHash.trim();
+  if (
+    trimmed.startsWith('pbkdf2_sha256$') ||
+    trimmed.startsWith('$pbkdf2-sha256$') ||
+    trimmed.startsWith('pbkdf2$')
+  ) {
+    const parts = trimmed.replace(/^\$+/, '').split('$');
+    if (parts.length === 4) {
+      const parsedIter = parseInt(parts[1], 10);
+      if (!Number.isFinite(parsedIter) || parsedIter < 1 || parsedIter > 500000) return false;
+      iterations = parsedIter;
+      saltStr = parts[2];
+      expectedHex = parts[3].toLowerCase();
+    } else if (parts.length === 3) {
+      saltStr = parts[1];
+      expectedHex = parts[2].toLowerCase();
+    }
+  } else if (trimmed.includes(':') && !trimmed.startsWith('$2')) {
+    const parts = trimmed.split(':');
+    if (parts.length === 2) {
+      saltStr = parts[0];
+      expectedHex = parts[1].toLowerCase();
+    }
+  }
+
+  if (!saltStr || !expectedHex) return false;
+
+  const saltAsHex = hexToBytes(saltStr);
+  if (saltAsHex) {
+    const computed = await derivePbkdf2Hex(password, saltAsHex, iterations);
+    if (constantTimeEqual(computed.toLowerCase(), expectedHex)) {
+      return true;
+    }
+  }
+
+  // Fallback if an earlier implementation hashed with UTF-8 string salt bytes
+  const computedUtf8 = await derivePbkdf2Hex(
+    password,
+    new TextEncoder().encode(saltStr),
+    iterations
   );
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: salt.buffer as ArrayBuffer,
-      iterations: 100000,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    256
-  );
-  return constantTimeEqual(new Uint8Array(derived), expected);
+  return constantTimeEqual(computedUtf8.toLowerCase(), expectedHex);
 }
 
-interface TokenPayload {
-  u: string;
-  r: 'admin';
-  mcp: boolean;
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(input: string): Uint8Array | null {
+  try {
+    const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+interface HmacAdminTokenPayload {
+  sub: string;
+  ver: string;
   exp: number;
 }
 
-async function signAdminToken(payload: TokenPayload, secret: string): Promise<string> {
-  const enc = new TextEncoder();
-  const payloadBytes = enc.encode(JSON.stringify(payload));
-  const payloadB64 = toBase64Url(payloadBytes);
+async function signHmacSessionToken(
+  payload: HmacAdminTokenPayload,
+  secret: string
+): Promise<string> {
+  const dataBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const payloadB64 = toBase64Url(dataBytes);
   const key = await crypto.subtle.importKey(
     'raw',
-    enc.encode(secret),
+    new TextEncoder().encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
-  const sigBuffer = await crypto.subtle.sign('HMAC', key, enc.encode(payloadB64));
-  const sigB64 = toBase64Url(new Uint8Array(sigBuffer));
-  return `${payloadB64}.${sigB64}`;
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return `v2.${payloadB64}.${toBase64Url(new Uint8Array(sig))}`;
 }
 
-async function verifyAdminToken(token: string, secret: string): Promise<TokenPayload | null> {
+async function verifyHmacSessionToken(
+  token: string,
+  secret: string
+): Promise<HmacAdminTokenPayload | null> {
+  if (!secret || !token.startsWith('v2.')) return null;
   const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return null;
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
 
+  const sigBytes = fromBase64Url(sigB64);
+  if (!sigBytes) return null;
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  const sigCopy = new Uint8Array(sigBytes.byteLength);
+  sigCopy.set(sigBytes);
+  const ok = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigCopy.buffer,
+    new TextEncoder().encode(payloadB64)
+  );
+  if (!ok) return null;
+
+  const payloadBytes = fromBase64Url(payloadB64);
+  if (!payloadBytes) return null;
   try {
-    const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    );
-    const sigBytes = fromBase64Url(sigB64);
-    const valid = await crypto.subtle.verify(
-      'HMAC',
-      key,
-      sigBytes.buffer as ArrayBuffer,
-      enc.encode(payloadB64)
-    );
-    if (!valid) return null;
-
-    const jsonStr = new TextDecoder().decode(fromBase64Url(payloadB64));
-    const parsed = JSON.parse(jsonStr) as TokenPayload;
-    if (!parsed || !parsed.u || typeof parsed.exp !== 'number') return null;
-    if (Date.now() > parsed.exp) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as HmacAdminTokenPayload;
+    if (!parsed?.sub || !parsed?.exp || Date.now() >= parsed.exp) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
   }
+}
+
+function parseCookies(request: Request): Record<string, string> {
+  const raw = request.headers.get('Cookie') || '';
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(request: Request): boolean {
+  const url = new URL(request.url);
+  if (url.protocol === 'https:') return true;
+  const proto = (request.headers.get('x-forwarded-proto') || '').toLowerCase();
+  return proto.split(',')[0].trim() === 'https';
+}
+
+function buildAdminSessionCookie(
+  token: string,
+  request: Request,
+  maxAgeSeconds = ADMIN_SESSION_TTL_SECONDS
+): string {
+  const encoded = encodeURIComponent(token);
+  if (isSecureRequest(request)) {
+    return `${ADMIN_SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${maxAgeSeconds}`;
+  }
+  return `${ADMIN_SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+function clearAdminSessionCookie(request: Request): string {
+  if (isSecureRequest(request)) {
+    return `${ADMIN_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`;
+  }
+  return `${ADMIN_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+function extractAdminSessionToken(request: Request): string {
+  const cookies = parseCookies(request);
+  if (cookies[ADMIN_SESSION_COOKIE_NAME]) {
+    return cookies[ADMIN_SESSION_COOKIE_NAME].trim();
+  }
+  const authHeader = request.headers.get('Authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function verifyAdminMutationOrigin(request: Request): boolean {
+  const xrw = (request.headers.get('X-Requested-With') || '').trim().toLowerCase();
+  if (xrw === 'xmlhttprequest') return true;
+
+  const origin = request.headers.get('Origin');
+  const host = request.headers.get('X-Forwarded-Host') || request.headers.get('Host') || '';
+  if (origin && host) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.host.toLowerCase() === host.split(',')[0].trim().toLowerCase()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 class SupabaseHttpError extends Error {
@@ -348,12 +571,39 @@ async function supabaseRest<T = any>(
     method?: string;
     body?: unknown;
     prefer?: string;
+    userJwt?: string;
+    adminSessionToken?: string;
+    useServiceRole?: boolean;
   } = {}
 ): Promise<T> {
+  if (!cfg.supabaseUrl) {
+    throw new SupabaseHttpError(
+      cfg.supabaseUrlError || 'Supabase URL is not configured.',
+      503,
+      'SUPABASE_UNCONFIGURED'
+    );
+  }
+
+  const useService = Boolean(init.useServiceRole && cfg.supabaseServiceKey);
+  const apiKey = useService
+    ? cfg.supabaseServiceKey
+    : cfg.supabaseAnonKey || cfg.supabaseServiceKey;
+
+  if (!apiKey) {
+    throw new SupabaseHttpError(
+      'Supabase API key is not configured on the server.',
+      503,
+      'SUPABASE_UNCONFIGURED'
+    );
+  }
+
   const headers: Record<string, string> = {
-    ...buildSupabaseAuthHeaders(cfg.supabaseServiceKey),
+    ...buildSupabaseHeaders(apiKey, init.userJwt),
     'Content-Type': 'application/json',
   };
+  if (!useService && init.adminSessionToken) {
+    headers['x-admin-session'] = init.adminSessionToken;
+  }
   if (init.prefer) {
     headers['Prefer'] = init.prefer;
   }
@@ -375,7 +625,7 @@ async function supabaseRest<T = any>(
     }
     const reason =
       causeCode === 'ENOTFOUND'
-        ? `Supabase host "${host}" could not be resolved (DNS ENOTFOUND). Verify your Project URL in Supabase Dashboard -> Project Settings -> API and check whether the project was paused, deleted, or mistyped.`
+        ? `Supabase host "${host}" could not be resolved (DNS ENOTFOUND). Verify your Project URL in Supabase Dashboard -> Project Settings -> API.`
         : `Unable to reach Supabase host "${host}" (${causeCode || networkErr?.message || 'network error'}).`;
     const wrapped = new SupabaseHttpError(reason, 502, causeCode || 'NETWORK_ERROR');
     (wrapped as any).cause = networkErr?.cause;
@@ -397,6 +647,22 @@ async function supabaseRest<T = any>(
       (data && typeof data === 'object' && (data.message || data.error_description || data.hint)) ||
       `Supabase REST error (${res.status})`;
     const code = data && typeof data === 'object' ? data.code : undefined;
+
+    if (
+      useService &&
+      res.status === 401 &&
+      cfg.supabaseAnonKey &&
+      String(msg).toLowerCase().includes('invalid api key')
+    ) {
+      invalidServiceKeyCache.add(`${cfg.supabaseUrl}::${cfg.supabaseServiceKey}`);
+      cfg.supabaseServiceKey = '';
+      cfg.serviceKeyMismatch = true;
+      return supabaseRest<T>(cfg, path, {
+        ...init,
+        useServiceRole: false,
+      });
+    }
+
     throw new SupabaseHttpError(String(msg), res.status, code);
   }
 
@@ -405,40 +671,18 @@ async function supabaseRest<T = any>(
 
 const numericSchemaCache = new Map<string, boolean>();
 
-async function supabaseRestPublic<T = any>(cfg: ResolvedConfig, path: string): Promise<T> {
-  const key = cfg.supabaseAnonKey;
-  const res = await fetch(`${cfg.supabaseUrl}/rest/v1${path}`, {
-    method: 'GET',
-    headers: {
-      ...buildSupabaseAuthHeaders(key),
-      'Content-Type': 'application/json',
-    },
-  });
-  const text = await res.text();
-  let data: any = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
-    }
-  }
-  if (!res.ok) {
-    const msg =
-      (data && typeof data === 'object' && (data.message || data.error_description || data.hint)) ||
-      `Supabase public REST error (${res.status})`;
-    const code = data && typeof data === 'object' ? data.code : undefined;
-    throw new SupabaseHttpError(String(msg), res.status, code);
-  }
-  return data as T;
-}
-
-async function detectNumericPkSchema(cfg: ResolvedConfig): Promise<boolean> {
-  if (!cfg.supabaseConfigured || !cfg.supabaseUrl) return false;
+async function detectNumericPkSchema(
+  cfg: ResolvedConfig,
+  adminSessionToken?: string
+): Promise<boolean> {
+  if (!cfg.supabaseUrl) return false;
   const cached = numericSchemaCache.get(cfg.supabaseUrl);
   if (cached !== undefined) return cached;
   try {
-    await supabaseRest(cfg, '/products?select=id&id=eq.not_a_numeric_id&limit=1');
+    await supabaseRest(cfg, '/products?select=id&id=eq.not_a_numeric_id&limit=1', {
+      adminSessionToken,
+      useServiceRole: Boolean(cfg.supabaseServiceKey),
+    });
     numericSchemaCache.set(cfg.supabaseUrl, false);
     return false;
   } catch (err: any) {
@@ -452,120 +696,321 @@ async function detectNumericPkSchema(cfg: ResolvedConfig): Promise<boolean> {
   }
 }
 
-function buildSettingsDbPayload(s: WebsiteSettings): Record<string, unknown> {
-  const heroImgs =
-    Array.isArray(s.heroImages) && s.heroImages.length > 0
-      ? s.heroImages.map((u) => sanitizeImageUrl(u)).filter(Boolean)
-      : s.heroImage
-      ? [sanitizeImageUrl(s.heroImage)].filter(Boolean)
-      : [HERO_IMAGE];
+interface VerifiedAdminContext {
+  id: string;
+  username: string;
+  role: 'admin' | 'super_admin';
+  mustChangePassword: boolean;
+  sessionToken: string;
+}
 
-  const primaryHero = heroImgs[0] || sanitizeImageUrl(s.heroImage, HERO_IMAGE) || HERO_IMAGE;
+interface AdminUserRow {
+  id: string;
+  auth_user_id?: string | null;
+  username: string;
+  email?: string | null;
+  password_hash?: string | null;
+  role: string;
+  must_change_password?: boolean;
+}
 
+async function computeCredentialVersion(row: AdminUserRow): Promise<string> {
+  const hash = await sha256Hex(`${row.username}::${row.password_hash || ''}::${row.role}`);
+  return hash.slice(0, 16);
+}
+
+async function verifyAdminPassword(
+  cfg: ResolvedConfig,
+  password: string,
+  row: AdminUserRow
+): Promise<boolean> {
+  if (!password) return false;
+
+  const storedHash = (row.password_hash || '').trim();
+  if (storedHash) {
+    if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+      try {
+        const verified = await supabaseRest<boolean>(cfg, '/rpc/verify_admin_password_hash', {
+          method: 'POST',
+          body: { p_password: password, p_stored_hash: storedHash },
+          useServiceRole: true,
+        });
+        return Boolean(verified);
+      } catch {
+        return false;
+      }
+    }
+    return verifyPasswordPbkdf2(password, storedHash);
+  }
+
+  // Seamless fallback if an existing admin row only had email + Supabase Auth linked
+  if (row.email && (cfg.supabaseAnonKey || cfg.supabaseServiceKey)) {
+    const apiKey = cfg.supabaseAnonKey || cfg.supabaseServiceKey;
+    try {
+      const authRes = await fetch(`${cfg.supabaseUrl}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: {
+          apikey: apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: row.email, password }),
+      });
+      return authRes.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+async function createServiceAdminSession(
+  cfg: ResolvedConfig,
+  row: AdminUserRow
+): Promise<string> {
+  const token = randomTokenHex(32);
+  const tokenHash = await sha256Hex(token);
+  const expiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000).toISOString();
+
+  try {
+    await supabaseRest(cfg, '/admin_sessions', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: {
+        admin_user_id: row.id,
+        token_hash: tokenHash,
+        expires_at: expiresAt,
+      },
+      useServiceRole: true,
+    });
+    return token;
+  } catch (err: any) {
+    // Fallback to deterministic HMAC-SHA256 signed token if migration 005 admin_sessions table hasn't been created yet
+    const missingTable =
+      err?.code === '42P01' ||
+      err?.code === 'PGRST205' ||
+      String(err?.message || '').includes('does not exist');
+    if (missingTable && cfg.sessionSecret) {
+      const ver = await computeCredentialVersion(row);
+      return signHmacSessionToken(
+        {
+          sub: String(row.id),
+          ver,
+          exp: Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000,
+        },
+        cfg.sessionSecret
+      );
+    }
+    throw err;
+  }
+}
+
+async function maybeSeedBootstrapAdmin(cfg: ResolvedConfig): Promise<boolean> {
+  const rows = await supabaseRest<AdminUserRow[]>(
+    cfg,
+    '/admin_users?select=id&role=in.(admin,super_admin)&limit=1',
+    { useServiceRole: true }
+  );
+  if (rows.length > 0) return true;
+
+  if (cfg.bootstrapUsername && cfg.bootstrapPassword) {
+    const hash = await hashPasswordPbkdf2(cfg.bootstrapPassword);
+    await supabaseRest(cfg, '/admin_users', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: {
+        username: cfg.bootstrapUsername,
+        password_hash: hash,
+        role: 'admin',
+        must_change_password: false,
+      },
+      useServiceRole: true,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+async function verifyBearerUser(
+  request: Request,
+  cfg: ResolvedConfig
+): Promise<{ userId: string; email: string; accessToken: string } | null> {
+  const authHeader = request.headers.get('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token || !cfg.supabaseUrl) return null;
+
+  const apiKey = cfg.supabaseAnonKey || cfg.supabaseServiceKey;
+  if (!apiKey) return null;
+
+  const res = await fetch(`${cfg.supabaseUrl}/auth/v1/user`, {
+    method: 'GET',
+    headers: {
+      apikey: apiKey,
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) return null;
+
+  const user = (await res.json()) as { id?: string; email?: string };
+  if (!user?.id) return null;
   return {
-    id: 1,
-    shop_name: String(s.shopName || 'FASHIONFLOW PRO').trim(),
-    logo_url: sanitizeImageUrl(s.logoUrl, ''),
-    announcement_text: String(s.announcementText || ''),
-    hero_image: primaryHero,
-    hero_images: heroImgs,
-    hero_autoplay: s.heroAutoplay !== false,
-    hero_interval_seconds: Math.max(1, Math.min(30, Number(s.heroIntervalSeconds) || 3)),
-    hero_image_position: ['center', 'top', 'bottom', 'left', 'right'].includes(s.heroImagePosition)
-      ? s.heroImagePosition
-      : 'center',
-    hero_overlay_opacity: Math.max(10, Math.min(90, Number(s.heroOverlayOpacity) || 40)),
-    hero_headline: String(s.heroHeadline || ''),
-    hero_subtitle: String(s.heroSubtitle || ''),
-    hero_primary_button_text: String(s.heroPrimaryButtonText || 'Shop Collection'),
-    hero_primary_button_link: sanitizeLinkUrl(s.heroPrimaryButtonLink, '#shop'),
-    hero_secondary_button_text: String(s.heroSecondaryButtonText || 'Explore Lookbook'),
-    hero_secondary_button_link: sanitizeLinkUrl(s.heroSecondaryButtonLink, '#craftsmanship'),
-    show_secondary_button: Boolean(s.showSecondaryButton),
-    featured_section_title: String(s.featuredSectionTitle || ''),
-    featured_section_subtitle: String(s.featuredSectionSubtitle || ''),
-    show_editorial_section: Boolean(s.showEditorialSection),
-    editorial_title: String(s.editorialTitle || ''),
-    editorial_text: String(s.editorialText || ''),
-    contact_phone: String(s.contactPhone || ''),
-    contact_email: String(s.contactEmail || ''),
-    contact_address: String(s.contactAddress || ''),
-    instagram_url: sanitizeLinkUrl(s.instagramUrl, ''),
-    facebook_url: sanitizeLinkUrl(s.facebookUrl, ''),
-    pinterest_url: sanitizeLinkUrl(s.pinterestUrl, ''),
-    footer_text: String(s.footerText || ''),
-    shipping_fee: Math.max(0, Number(s.shippingFee) || 0),
-    free_shipping_threshold: Math.max(0, Number(s.freeShippingThreshold) || 0),
-    enable_delivery_fee: s.enableDeliveryFee !== false,
-    delivery_fee_in_dhaka: Math.max(0, Number(s.deliveryFeeInDhaka ?? 100)),
-    delivery_fee_out_of_dhaka: Math.max(0, Number(s.deliveryFeeOutOfDhaka ?? 120)),
-    delivery_in_dhaka_label: String(s.deliveryInDhakaLabel || 'In Dhaka'),
-    delivery_out_of_dhaka_label: String(s.deliveryOutOfDhakaLabel || 'Out of Dhaka'),
-    delivery_info: String(s.deliveryInfo || ''),
-    return_policy: String(s.returnPolicy || ''),
-    currency_symbol: String(s.currencySymbol || '$'),
-    updated_at: new Date().toISOString(),
+    userId: String(user.id),
+    email: String(user.email || ''),
+    accessToken: token,
   };
 }
 
-function buildProductDbPayload(p: Product, omitId = false): Record<string, unknown> {
-  const safeImages = (Array.isArray(p.images) ? p.images : [])
-    .map((u) => sanitizeImageUrl(u))
-    .filter(Boolean);
-
-  const payload: Record<string, unknown> = {
-    name: p.name.trim(),
-    sku: p.sku.trim(),
-    description: p.description || '',
-    price: Math.max(0, Number(p.price) || 0),
-    original_price:
-      p.originalPrice != null && Number(p.originalPrice) >= Number(p.price)
-        ? Number(p.originalPrice)
-        : null,
-    stock: Math.max(0, Math.floor(Number(p.stock) || 0)),
-    images: safeImages.length > 0 ? safeImages : [HERO_IMAGE],
-    category_ids: Array.isArray(p.categoryIds) ? p.categoryIds : [],
-    sizes: Array.isArray(p.sizes) && p.sizes.length > 0 ? p.sizes : ['Standard'],
-    colors: Array.isArray(p.colors) ? p.colors : [],
-    featured: Boolean(p.featured),
-    new_arrival: Boolean(p.newArrival),
-    on_sale: Boolean(p.onSale),
-    published: Boolean(p.published),
-    is_demo: Boolean(p.isDemo),
-    created_at: p.createdAt || new Date().toISOString(),
-    updated_at: p.updatedAt || new Date().toISOString(),
-  };
-
-  if (!omitId) {
-    payload.id = p.id;
+async function requireAdmin(
+  request: Request,
+  cfg: ResolvedConfig
+): Promise<VerifiedAdminContext | Response> {
+  if (!cfg.supabaseServerReady) {
+    return jsonResponse(
+      {
+        error:
+          cfg.supabaseUrlError ||
+          'Supabase environment variables are not configured on the server.',
+      },
+      503
+    );
   }
-  return payload;
-}
 
-function buildCategoryDbPayload(c: Category, omitId = false): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    name: c.name.trim(),
-    slug: c.slug.trim(),
-    description: c.description || '',
-    image: sanitizeImageUrl(c.image, IMG_MENS_COAT) || IMG_MENS_COAT,
-    display_order: Number(c.displayOrder) || 0,
-    featured: Boolean(c.featured),
-    updated_at: new Date().toISOString(),
-  };
-  if (!omitId) {
-    payload.id = c.id;
+  const token = extractAdminSessionToken(request);
+  if (!token) {
+    return jsonResponse({ error: 'Administrator sign-in required.' }, 401);
   }
-  return payload;
+
+  // Mode A: Service-role configured on server/Worker
+  if (cfg.supabaseServiceKey) {
+    // 1. HMAC signed token path (works even before migration 005 admin_sessions table exists)
+    if (token.startsWith('v2.') && cfg.sessionSecret) {
+      const payload = await verifyHmacSessionToken(token, cfg.sessionSecret);
+      if (!payload) {
+        return jsonResponse({ error: 'Session expired. Please sign in again.' }, 401);
+      }
+      const rows = await supabaseRest<AdminUserRow[]>(
+        cfg,
+        `/admin_users?select=id,username,email,password_hash,role,must_change_password&id=eq.${encodeURIComponent(
+          payload.sub
+        )}&role=in.(admin,super_admin)&limit=1`,
+        { useServiceRole: true }
+      );
+      const adminRow = rows[0];
+      if (!adminRow) {
+        return jsonResponse({ error: 'Administrator account no longer authorized.' }, 401);
+      }
+      const currentVer = await computeCredentialVersion(adminRow);
+      if (!constantTimeEqual(currentVer, payload.ver)) {
+        return jsonResponse(
+          { error: 'Credentials changed. Please sign in with your updated credentials.' },
+          401
+        );
+      }
+      return {
+        id: String(adminRow.id),
+        username: String(adminRow.username),
+        role: adminRow.role === 'super_admin' ? 'super_admin' : 'admin',
+        mustChangePassword: Boolean(adminRow.must_change_password),
+        sessionToken: token,
+      };
+    }
+
+    // 2. Database-backed opaque token in public.admin_sessions
+    const tokenHash = await sha256Hex(token);
+    try {
+      const sessions = await supabaseRest<any[]>(
+        cfg,
+        `/admin_sessions?select=admin_user_id,expires_at&token_hash=eq.${encodeURIComponent(
+          tokenHash
+        )}&limit=1`,
+        { useServiceRole: true }
+      );
+      const sess = sessions[0];
+      if (!sess || new Date(sess.expires_at).getTime() <= Date.now()) {
+        return jsonResponse({ error: 'Invalid or expired administrator session.' }, 401);
+      }
+
+      const rows = await supabaseRest<AdminUserRow[]>(
+        cfg,
+        `/admin_users?select=id,username,role,must_change_password&id=eq.${encodeURIComponent(
+          String(sess.admin_user_id)
+        )}&role=in.(admin,super_admin)&limit=1`,
+        { useServiceRole: true }
+      );
+      const adminRow = rows[0];
+      if (!adminRow) {
+        return jsonResponse({ error: 'Administrator account no longer authorized.' }, 401);
+      }
+
+      return {
+        id: String(adminRow.id),
+        username: String(adminRow.username),
+        role: adminRow.role === 'super_admin' ? 'super_admin' : 'admin',
+        mustChangePassword: Boolean(adminRow.must_change_password),
+        sessionToken: token,
+      };
+    } catch (err: any) {
+      const missingTable =
+        err?.code === '42P01' ||
+        err?.code === 'PGRST205' ||
+        String(err?.message || '').includes('does not exist');
+      if (missingTable) {
+        return jsonResponse({ error: 'Session expired. Please sign in again.' }, 401);
+      }
+      throw err;
+    }
+  }
+
+  // Mode B: Anon/Publishable key only -> verify via Migration 005 RPC & forward x-admin-session header
+  try {
+    const res = await supabaseRest<{
+      valid?: boolean;
+      user?: { id?: string; username?: string; role?: string; mustChangePassword?: boolean };
+    }>(cfg, '/rpc/verify_admin_session_token', {
+      method: 'POST',
+      body: { p_token: token },
+      useServiceRole: false,
+    });
+    if (!res?.valid || !res.user?.username) {
+      return jsonResponse({ error: 'Invalid or expired administrator session.' }, 401);
+    }
+    return {
+      id: String(res.user.id || ''),
+      username: String(res.user.username),
+      role: res.user.role === 'super_admin' ? 'super_admin' : 'admin',
+      mustChangePassword: Boolean(res.user.mustChangePassword),
+      sessionToken: token,
+    };
+  } catch (err: any) {
+    if (err?.code === 'PGRST202' || String(err?.message || '').includes('verify_admin_session_token')) {
+      return jsonResponse(
+        {
+          error:
+            'Run supabase/migrations/005_restore_username_auth.sql in Supabase SQL Editor (or configure SUPABASE_SERVICE_ROLE_KEY on the server).',
+        },
+        503
+      );
+    }
+    throw err;
+  }
 }
 
-async function seedDefaultCatalogToSupabase(cfg: ResolvedConfig): Promise<void> {
+async function seedDefaultCatalogToSupabase(
+  cfg: ResolvedConfig,
+  adminSessionToken?: string
+): Promise<void> {
   const defaults = createInitialStore();
-  const isNumericPk = await detectNumericPkSchema(cfg);
+  const isNumericPk = await detectNumericPkSchema(cfg, adminSessionToken);
+  const useServiceRole = Boolean(cfg.supabaseServiceKey);
 
   await supabaseRest(cfg, '/website_settings?on_conflict=id', {
     method: 'POST',
     prefer: 'resolution=ignore-duplicates,return=minimal',
     body: buildSettingsDbPayload(defaults.settings),
+    adminSessionToken,
+    useServiceRole,
   });
 
   if (isNumericPk) {
@@ -573,8 +1018,13 @@ async function seedDefaultCatalogToSupabase(cfg: ResolvedConfig): Promise<void> 
       method: 'POST',
       prefer: 'resolution=ignore-duplicates,return=minimal',
       body: defaults.categories.map((c) => buildCategoryDbPayload(c, true)),
+      adminSessionToken,
+      useServiceRole,
     });
-    const catRows = await supabaseRest<any[]>(cfg, '/categories?select=id,slug');
+    const catRows = await supabaseRest<any[]>(cfg, '/categories?select=id,slug', {
+      adminSessionToken,
+      useServiceRole,
+    });
     const slugToDbId = new Map<string, string>();
     for (const row of catRows) {
       if (row.slug) slugToDbId.set(String(row.slug), String(row.id));
@@ -597,6 +1047,8 @@ async function seedDefaultCatalogToSupabase(cfg: ResolvedConfig): Promise<void> 
           true
         )
       ),
+      adminSessionToken,
+      useServiceRole,
     });
     return;
   }
@@ -605,372 +1057,53 @@ async function seedDefaultCatalogToSupabase(cfg: ResolvedConfig): Promise<void> 
     method: 'POST',
     prefer: 'resolution=ignore-duplicates,return=minimal',
     body: defaults.categories.map((c) => buildCategoryDbPayload(c, false)),
+    adminSessionToken,
+    useServiceRole,
   });
   await supabaseRest(cfg, '/products?on_conflict=id', {
     method: 'POST',
     prefer: 'resolution=ignore-duplicates,return=minimal',
     body: defaults.products.map((p) => buildProductDbPayload(p, false)),
+    adminSessionToken,
+    useServiceRole,
   });
 }
 
-async function loadStoreFromBackend(
+async function loadStoreFromSupabase(
   cfg: ResolvedConfig,
-  includeAllProducts: boolean
+  includeAllProducts: boolean,
+  adminSessionToken?: string
 ): Promise<{
   settings: WebsiteSettings;
   categories: Category[];
   products: Product[];
-  source: 'supabase' | 'memory';
+  source: 'supabase';
 }> {
-  if (cfg.supabaseConfigured) {
-    const [settingsRows, categoryRows, productRows] = await Promise.all([
-      supabaseRest<any[]>(cfg, '/website_settings?select=*&id=eq.1&limit=1'),
-      supabaseRest<any[]>(cfg, '/categories?select=*&order=display_order.asc'),
-      supabaseRest<any[]>(
-        cfg,
-        includeAllProducts
-          ? '/products?select=*&order=created_at.desc'
-          : '/products?select=*&published=eq.true&order=created_at.desc'
-      ),
-    ]);
-
-    // Auto-seed once ONLY if the fresh Supabase database is completely empty across all core tables
-    if (
-      settingsRows.length === 0 &&
-      categoryRows.length === 0 &&
-      productRows.length === 0
-    ) {
-      await seedDefaultCatalogToSupabase(cfg);
-      const [s2, c2, p2] = await Promise.all([
-        supabaseRest<any[]>(cfg, '/website_settings?select=*&id=eq.1&limit=1'),
-        supabaseRest<any[]>(cfg, '/categories?select=*&order=display_order.asc'),
-        supabaseRest<any[]>(
-          cfg,
-          includeAllProducts
-            ? '/products?select=*&order=created_at.desc'
-            : '/products?select=*&published=eq.true&order=created_at.desc'
-        ),
-      ]);
-      const fallback = createInitialStore().settings;
-      return {
-        settings: s2[0] ? mapSupabaseSettingsRow(s2[0]) : fallback,
-        categories: c2.map(mapSupabaseCategoryRow),
-        products: p2.map(mapSupabaseProductRow),
-        source: 'supabase',
-      };
-    }
-
-    const fallbackSettings = createInitialStore().settings;
-    return {
-      settings: settingsRows[0] ? mapSupabaseSettingsRow(settingsRows[0]) : fallbackSettings,
-      categories: categoryRows.map(mapSupabaseCategoryRow),
-      products: productRows.map(mapSupabaseProductRow),
-      source: 'supabase',
-    };
-  }
-
-  // Public read-only storefront fallback when only VITE_SUPABASE_PUBLISHABLE_KEY is configured
-  if (!includeAllProducts && cfg.supabaseUrl && cfg.supabaseAnonKey) {
-    const [settingsRows, categoryRows, productRows] = await Promise.all([
-      supabaseRestPublic<any[]>(cfg, '/website_settings?select=*&id=eq.1&limit=1'),
-      supabaseRestPublic<any[]>(cfg, '/categories?select=*&order=display_order.asc'),
-      supabaseRestPublic<any[]>(cfg, '/products?select=*&published=eq.true&order=created_at.desc'),
-    ]);
-    if (
-      settingsRows.length > 0 ||
-      categoryRows.length > 0 ||
-      productRows.length > 0
-    ) {
-      const fallbackSettings = createInitialStore().settings;
-      return {
-        settings: settingsRows[0] ? mapSupabaseSettingsRow(settingsRows[0]) : fallbackSettings,
-        categories: categoryRows.map(mapSupabaseCategoryRow),
-        products: productRows.map(mapSupabaseProductRow),
-        source: 'supabase',
-      };
-    }
-  }
-
-  const mem = getMemoryStore();
-  return {
-    settings: mem.settings,
-    categories: [...mem.categories].sort((a, b) => a.displayOrder - b.displayOrder),
-    products: includeAllProducts
-      ? mem.products
-      : mem.products.filter((p) => p.published),
-    source: 'memory',
-  };
-}
-
-function computeDeliveryFee(
-  settings: WebsiteSettings,
-  selectedDeliveryZone?: string
-): { shippingFee: number; deliveryZone: string; isDeliveryFeeEnabled: boolean } {
-  const isFeeEnabled = settings.enableDeliveryFee !== false;
-  if (!isFeeEnabled) {
-    return { shippingFee: 0, deliveryZone: 'Free Delivery', isDeliveryFeeEnabled: false };
-  }
-
-  const isOutOfDhaka =
-    selectedDeliveryZone === 'out_of_dhaka' ||
-    selectedDeliveryZone === 'Out of Dhaka' ||
-    (Boolean(settings.deliveryOutOfDhakaLabel) &&
-      selectedDeliveryZone === settings.deliveryOutOfDhakaLabel);
-
-  if (isOutOfDhaka) {
-    return {
-      shippingFee: Number(settings.deliveryFeeOutOfDhaka ?? 120),
-      deliveryZone: settings.deliveryOutOfDhakaLabel || 'Out of Dhaka',
-      isDeliveryFeeEnabled: true,
-    };
-  }
-
-  return {
-    shippingFee: Number(settings.deliveryFeeInDhaka ?? 100),
-    deliveryZone: settings.deliveryInDhakaLabel || 'In Dhaka',
-    isDeliveryFeeEnabled: true,
-  };
-}
-
-function validateCartAgainstCatalog(
-  items: CartItem[],
-  products: Product[],
-  settings: WebsiteSettings,
-  selectedDeliveryZone?: string
-) {
-  const validatedItems: OrderItem[] = [];
-  const errors: string[] = [];
-  const { shippingFee, deliveryZone, isDeliveryFeeEnabled } = computeDeliveryFee(
-    settings,
-    selectedDeliveryZone
-  );
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return {
-      valid: false,
-      errors: ['No garments selected for checkout.'],
-      items: [] as OrderItem[],
-      subtotal: 0,
-      shippingFee,
-      total: shippingFee,
-      freeShippingThreshold: settings.freeShippingThreshold,
-      currencySymbol: settings.currencySymbol,
-      deliveryZone,
-      isDeliveryFeeEnabled,
-    };
-  }
-
-  for (const item of items) {
-    const prod = products.find((p) => p.id === item.productId && p.published);
-    if (!prod) {
-      errors.push(`A selected item (${item.productId}) is no longer available.`);
-      continue;
-    }
-
-    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
-    if (prod.stock <= 0) {
-      errors.push(`"${prod.name}" is currently sold out.`);
-      continue;
-    }
-    if (qty > prod.stock) {
-      errors.push(`Only ${prod.stock} unit(s) of "${prod.name}" remain in inventory.`);
-    }
-
-    const selectedSize =
-      item.size && prod.sizes.includes(item.size)
-        ? item.size
-        : prod.sizes[0] || 'Standard';
-
-    const validColors = prod.colors.map((c) => c.name);
-    const selectedColor =
-      item.color && validColors.includes(item.color)
-        ? item.color
-        : prod.colors[0]?.name || 'Default';
-
-    const actualQty = Math.min(qty, prod.stock);
-    const unitPrice = Number(prod.price);
-    const lineTotal = Number((unitPrice * actualQty).toFixed(2));
-
-    validatedItems.push({
-      productId: prod.id,
-      productName: prod.name,
-      sku: prod.sku,
-      image: normalizeImageUrl(prod.images[0]) || HERO_IMAGE,
-      size: selectedSize,
-      color: selectedColor,
-      quantity: actualQty,
-      unitPrice,
-      lineTotal,
-    });
-  }
-
-  const subtotal = Number(
-    validatedItems.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2)
-  );
-  const total = Number((subtotal + shippingFee).toFixed(2));
-
-  return {
-    valid: errors.length === 0 && validatedItems.length > 0,
-    errors,
-    items: validatedItems,
-    subtotal,
-    shippingFee,
-    total,
-    freeShippingThreshold: settings.freeShippingThreshold,
-    currencySymbol: settings.currencySymbol,
-    deliveryZone,
-    isDeliveryFeeEnabled,
-  };
-}
-
-function maskCustomerName(name: string): string {
-  const parts = String(name || '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return 'Customer';
-  return parts
-    .map((part) => {
-      if (part.length <= 1) return '*';
-      if (part.length === 2) return `${part[0]}*`;
-      return `${part[0]}${'*'.repeat(Math.min(4, part.length - 2))}${part[part.length - 1]}`;
-    })
-    .join(' ');
-}
-
-function computeStatistics(products: Product[], orders: Order[]): AdminStatistics {
-  const realOrders = orders.filter((o) => !o.isDemo);
-  const demoOrders = orders.filter((o) => o.isDemo);
-
-  const realSales = realOrders
-    .filter((o) => o.status !== 'Cancelled')
-    .reduce((sum, o) => sum + o.total, 0);
-
-  const demoSales = demoOrders
-    .filter((o) => o.status !== 'Cancelled')
-    .reduce((sum, o) => sum + o.total, 0);
-
-  const lowStock = products.filter((p) => p.stock <= 5);
-
-  return {
-    totalOrders: orders.length,
-    realOrdersCount: realOrders.length,
-    demoOrdersCount: demoOrders.length,
-    totalSales: Number((realSales + demoSales).toFixed(2)),
-    realSales: Number(realSales.toFixed(2)),
-    demoSales: Number(demoSales.toFixed(2)),
-    pendingOrders: orders.filter((o) => o.status === 'Pending').length,
-    totalProducts: products.length,
-    publishedProducts: products.filter((p) => p.published).length,
-    lowStockProducts: lowStock,
-    recentOrders: orders.slice(0, 10),
-  };
-}
-
-async function getAdminRecord(cfg: ResolvedConfig): Promise<{
-  id?: string;
-  username: string;
-  passwordHash: string;
-  mustChangePassword: boolean;
-} | null> {
-  if (cfg.supabaseConfigured) {
-    const rows = await supabaseRest<any[]>(
+  const useServiceRole = Boolean(cfg.supabaseServiceKey);
+  const [settingsRows, categoryRows, productRows] = await Promise.all([
+    supabaseRest<any[]>(cfg, '/website_settings?select=*&id=eq.1&limit=1', {
+      adminSessionToken,
+      useServiceRole,
+    }),
+    supabaseRest<any[]>(cfg, '/categories?select=*&order=display_order.asc', {
+      adminSessionToken,
+      useServiceRole,
+    }),
+    supabaseRest<any[]>(
       cfg,
-      '/admin_users?select=id,username,password_hash,must_change_password&order=created_at.asc&limit=1'
-    );
-    if (rows.length === 0) return null;
-    return {
-      id: rows[0].id,
-      username: rows[0].username,
-      passwordHash: rows[0].password_hash,
-      mustChangePassword: Boolean(rows[0].must_change_password),
-    };
-  }
-  const mem = getMemoryStore();
-  if (!mem.admin) return null;
+      includeAllProducts
+        ? '/products?select=*&order=created_at.desc'
+        : '/products?select=*&published=eq.true&order=created_at.desc',
+      { adminSessionToken, useServiceRole }
+    ),
+  ]);
+
+  const fallbackSettings = createInitialStore().settings;
   return {
-    username: mem.admin.username,
-    passwordHash: mem.admin.passwordHash,
-    mustChangePassword: mem.admin.mustChangePassword,
-  };
-}
-
-async function saveAdminRecord(
-  cfg: ResolvedConfig,
-  record: {
-    id?: string;
-    username: string;
-    passwordHash: string;
-    mustChangePassword: boolean;
-  }
-): Promise<void> {
-  const now = new Date().toISOString();
-  if (cfg.supabaseConfigured) {
-    if (record.id) {
-      await supabaseRest(cfg, `/admin_users?id=eq.${encodeURIComponent(record.id)}`, {
-        method: 'PATCH',
-        prefer: 'return=minimal',
-        body: {
-          username: record.username,
-          password_hash: record.passwordHash,
-          must_change_password: record.mustChangePassword,
-          last_login_at: now,
-          updated_at: now,
-        },
-      });
-    } else {
-      await supabaseRest(cfg, '/admin_users', {
-        method: 'POST',
-        prefer: 'return=minimal',
-        body: {
-          username: record.username,
-          password_hash: record.passwordHash,
-          role: 'admin',
-          must_change_password: record.mustChangePassword,
-          last_login_at: now,
-          updated_at: now,
-        },
-      });
-    }
-    return;
-  }
-
-  const mem = getMemoryStore();
-  mem.admin = {
-    username: record.username,
-    passwordHash: record.passwordHash,
-    mustChangePassword: record.mustChangePassword,
-    lastUpdated: now,
-  };
-}
-
-async function requireAdmin(
-  request: Request,
-  cfg: ResolvedConfig
-): Promise<{ username: string; role: 'admin'; mustChangePassword: boolean } | Response> {
-  const authHeader = request.headers.get('Authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    return jsonResponse({ error: 'Administrator authentication required.' }, 401);
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return jsonResponse({ error: 'Administrator authentication required.' }, 401);
-  }
-
-  const verified = await verifyAdminToken(token, cfg.sessionSecret);
-  if (!verified) {
-    return jsonResponse({ error: 'Invalid or expired administrator session.' }, 401);
-  }
-
-  const adminRec = await getAdminRecord(cfg);
-  if (!adminRec || adminRec.username.toLowerCase() !== verified.u.toLowerCase()) {
-    return jsonResponse({ error: 'Administrator account no longer matches active session.' }, 401);
-  }
-
-  return {
-    username: adminRec.username,
-    role: 'admin',
-    mustChangePassword: adminRec.mustChangePassword,
+    settings: settingsRows[0] ? mapSupabaseSettingsRow(settingsRows[0]) : fallbackSettings,
+    categories: categoryRows.map(mapSupabaseCategoryRow),
+    products: productRows.map(mapSupabaseProductRow),
+    source: 'supabase',
   };
 }
 
@@ -1004,7 +1137,6 @@ function validateImageMagicBytes(bytes: Uint8Array, mime: string): boolean {
     );
   }
   if (mime === 'image/avif') {
-    // ISO BMFF box header: ....ftypavif or ....ftypavis
     return (
       bytes[4] === 0x66 &&
       bytes[5] === 0x74 &&
@@ -1035,37 +1167,98 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
 
   try {
     // ------------------------------------------------------------------
-    // 1. HEALTH & DIAGNOSTICS
+    // 1. PUBLIC CONFIG & HEALTH DIAGNOSTICS (Never exposes secrets)
     // ------------------------------------------------------------------
+    if (path === '/api/public-config' && method === 'GET') {
+      return jsonResponse({
+        configured: cfg.supabasePublicReady,
+        supabaseUrl: cfg.supabaseUrl || '',
+        supabasePublishableKey: cfg.supabaseAnonKey || '',
+      });
+    }
+
     if (path === '/api/health' && method === 'GET') {
       const start = Date.now();
-      if (!cfg.supabaseConfigured) {
+      if (!cfg.supabaseServerReady) {
         return jsonResponse({
-          ok: !cfg.supabaseUrlError,
-          storageMode: 'memory',
+          ok: false,
+          storageMode: 'unconfigured',
           connected: false,
           hasTables: false,
           latencyMs: 0,
-          ephemeralSessionSecret: cfg.ephemeralSecret,
           message: cfg.supabaseUrlError
             ? cfg.supabaseUrlError
-            : cfg.supabaseUrl
-            ? 'Supabase URL detected, but SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) is missing on the server. Running in preview memory mode until server secrets are configured.'
-            : 'Supabase environment variables are not configured. Running in server memory preview mode.',
+            : 'Supabase environment variables (SUPABASE_URL / VITE_SUPABASE_URL and key) are not configured on the server.',
         });
       }
 
       try {
-        await supabaseRest(cfg, '/website_settings?select=shop_name&limit=1');
+        await supabaseRest(cfg, '/website_settings?select=shop_name&limit=1', {
+          useServiceRole: Boolean(cfg.supabaseServiceKey),
+        });
+
+        const [authRpcReady, lookupRpcReady, profilesReady] = await Promise.all([
+          supabaseRest(cfg, '/rpc/get_admin_auth_status', {
+            method: 'POST',
+            body: {},
+            useServiceRole: Boolean(cfg.supabaseServiceKey),
+          })
+            .then(() => true)
+            .catch(() => false),
+          supabaseRest(cfg, '/rpc/lookup_order_status', {
+            method: 'POST',
+            body: { p_order_number: '__HEALTH_CHECK__' },
+            useServiceRole: Boolean(cfg.supabaseServiceKey),
+          })
+            .then(() => true)
+            .catch(() => false),
+          supabaseRest(cfg, '/customer_profiles?select=id&limit=1', {
+            useServiceRole: Boolean(cfg.supabaseServiceKey),
+          })
+            .then(() => true)
+            .catch(() => false),
+        ]);
+
         const latencyMs = Date.now() - start;
+        const warnings: string[] = [];
+        if (cfg.supabaseUrlRepaired) {
+          warnings.push(
+            'Configured SUPABASE_URL / VITE_SUPABASE_URL is missing ".co" (auto-repaired at runtime — update env var to include ".co").'
+          );
+        }
+        if (cfg.serviceKeyMismatch) {
+          warnings.push(
+            'Configured SUPABASE_SERVICE_ROLE_KEY belongs to a different Supabase project or is invalid (ignored; update or remove it in Worker secrets).'
+          );
+        }
+        if (!lookupRpcReady || !profilesReady) {
+          warnings.push(
+            'Run supabase/migrations/004_supabase_auth_and_rls_hardening.sql in Supabase SQL Editor.'
+          );
+        }
+        if (!authRpcReady) {
+          warnings.push(
+            'Run supabase/migrations/005_restore_username_auth.sql in Supabase SQL Editor.'
+          );
+        }
+
         return jsonResponse({
           ok: true,
           storageMode: 'supabase',
           connected: true,
           hasTables: true,
           latencyMs,
-          ephemeralSessionSecret: cfg.ephemeralSecret,
-          message: `Connected to shared Supabase PostgreSQL (${latencyMs}ms). All visitors share live data.`,
+          supabaseUrlRepaired: cfg.supabaseUrlRepaired || undefined,
+          serviceKeyMismatch: cfg.serviceKeyMismatch || undefined,
+          migrations: {
+            migration004Ready: lookupRpcReady && profilesReady,
+            migration005Ready: authRpcReady,
+          },
+          warnings: warnings.length > 0 ? warnings : undefined,
+          message:
+            warnings.length > 0
+              ? `Connected to shared Supabase PostgreSQL (${latencyMs}ms). Note: ${warnings.join(' ')}`
+              : `Connected to shared Supabase PostgreSQL (${latencyMs}ms). All visitors share live data.`,
         });
       } catch (err: any) {
         const latencyMs = Date.now() - start;
@@ -1093,41 +1286,42 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           latencyMs,
           causeCode: causeCode || undefined,
           message: missingTable
-            ? 'Connected to Supabase project, but database tables do not exist yet. Run migrations 001 and 002 in Supabase SQL Editor.'
+            ? 'Connected to Supabase project, but database tables do not exist yet. Run migrations 003, 004, and 005 in Supabase SQL Editor.'
             : `Supabase connection error: ${err?.message || 'Unknown error'}${detail ? ` [${detail}]` : ''}${hostNote}`,
         });
       }
     }
 
     // ------------------------------------------------------------------
-    // 2. PUBLIC STOREFRONT DATA
+    // 2. PUBLIC STOREFRONT DATA (Always live Supabase — zero mock fallback)
     // ------------------------------------------------------------------
     if (path === '/api/storefront' && method === 'GET') {
-      try {
-        const data = await loadStoreFromBackend(cfg, false);
-        return jsonResponse(data);
-      } catch (err: any) {
-        // If configured Supabase project cannot be resolved or tables aren't migrated yet,
-        // serve the built-in catalog so visitors do not hit a broken storefront while admin diagnostics flag the issue.
-        const mem = getMemoryStore();
-        return jsonResponse({
-          settings: mem.settings,
-          categories: [...mem.categories].sort((a, b) => a.displayOrder - b.displayOrder),
-          products: mem.products.filter((p) => p.published),
-          source: 'memory',
-          warning: err?.message || 'Supabase temporarily unreachable; displaying default catalog.',
-        });
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse(
+          {
+            error:
+              cfg.supabaseUrlError ||
+              'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.',
+            source: 'unconfigured',
+          },
+          503
+        );
       }
+      const data = await loadStoreFromSupabase(cfg, false);
+      return jsonResponse(data);
     }
 
     // ------------------------------------------------------------------
     // 3. PUBLIC CHECKOUT VALIDATION & VERIFIED ORDER CREATION
     // ------------------------------------------------------------------
     if (path === '/api/checkout/validate' && method === 'POST') {
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse({ error: 'Supabase is not configured.' }, 503);
+      }
       const body = await parseJsonBody<{ items?: CartItem[]; deliveryZone?: string }>(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
-      const store = await loadStoreFromBackend(cfg, false);
+      const store = await loadStoreFromSupabase(cfg, false);
       const validation = validateCartAgainstCatalog(
         body.items || [],
         store.products,
@@ -1138,6 +1332,13 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
     }
 
     if (path === '/api/orders' && method === 'POST') {
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse(
+          { success: false, error: 'Database is not configured for order processing.' },
+          503
+        );
+      }
+
       const body = await parseJsonBody<{
         idempotencyKey?: string;
         customerName: string;
@@ -1170,161 +1371,94 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       }
 
       const checkoutSource = body.checkoutSource === 'cart' ? 'cart' : 'buy_now';
+      const caller = await verifyBearerUser(request, cfg);
 
-      if (cfg.supabaseConfigured) {
-        const store = await loadStoreFromBackend(cfg, false);
-        const validation = validateCartAgainstCatalog(
-          body.items,
-          store.products,
-          store.settings,
-          body.deliveryZone
-        );
-
-        if (!validation.valid) {
-          return jsonResponse(
-            {
-              success: false,
-              error: validation.errors[0] || 'Unable to validate items against live stock.',
-            },
-            400
-          );
-        }
-
-        // Check existing order for idempotency first
-        if (body.idempotencyKey) {
-          const existingRows = await supabaseRest<any[]>(
-            cfg,
-            `/orders?select=*&idempotency_key=eq.${encodeURIComponent(body.idempotencyKey)}&limit=1`
-          );
-          if (existingRows.length > 0) {
-            return jsonResponse({ success: true, order: mapSupabaseOrderRow(existingRows[0]) });
-          }
-        }
-
-        const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-        const orderNumber = `FFP-${new Date().getFullYear()}-${randomSuffix}`;
-        const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-        const rpcPayloadWithZone = {
-          p_order_id: orderId,
-          p_order_number: orderNumber,
-          p_idempotency_key: body.idempotencyKey || null,
-          p_customer_name: body.customerName.trim(),
-          p_customer_phone: body.customerPhone.trim(),
-          p_customer_email: body.customerEmail?.trim() || null,
-          p_delivery_address: body.deliveryAddress.trim(),
-          p_city: body.city.trim(),
-          p_postal_code: body.postalCode?.trim() || null,
-          p_order_notes: body.orderNotes?.trim() || null,
-          p_checkout_source: checkoutSource,
-          p_items: validation.items.map((it) => ({
-            productId: it.productId,
-            size: it.size,
-            color: it.color,
-            quantity: it.quantity,
-          })),
-          p_delivery_zone: validation.deliveryZone,
-        };
-
-        let createdOrderId = orderId;
-        try {
-          const rpcRes = await supabaseRest<any>(cfg, '/rpc/create_verified_order', {
-            method: 'POST',
-            body: rpcPayloadWithZone,
-          });
-          if (rpcRes && typeof rpcRes === 'object' && rpcRes.orderId) {
-            createdOrderId = rpcRes.orderId;
-          }
-        } catch (rpcErr: any) {
-          // Graceful backward-compatibility if SQL migration 002 hasn't been applied yet
-          const isOldSignature =
-            rpcErr?.code === 'PGRST202' ||
-            String(rpcErr?.message || '').includes('p_delivery_zone');
-
-          if (!isOldSignature) {
-            return jsonResponse(
-              { success: false, error: rpcErr?.message || 'Failed to reserve stock for order.' },
-              400
-            );
-          }
-
-          const { p_delivery_zone: _omitted, ...legacyRpcPayload } = rpcPayloadWithZone;
-          const legacyRes = await supabaseRest<any>(cfg, '/rpc/create_verified_order', {
-            method: 'POST',
-            body: legacyRpcPayload,
-          });
-          if (legacyRes && typeof legacyRes === 'object' && legacyRes.orderId) {
-            createdOrderId = legacyRes.orderId;
-          }
-
-          // Reconcile server-computed delivery zone shipping fee and total on the created row
-          await supabaseRest(cfg, `/orders?id=eq.${encodeURIComponent(createdOrderId)}`, {
-            method: 'PATCH',
-            prefer: 'return=minimal',
-            body: {
-              shipping_fee: validation.shippingFee,
-              total: validation.total,
-            },
-          });
-        }
-
-        const createdRows = await supabaseRest<any[]>(
-          cfg,
-          `/orders?select=*&id=eq.${encodeURIComponent(createdOrderId)}&limit=1`
-        );
-        if (createdRows.length === 0) {
-          return jsonResponse(
-            { success: false, error: 'Order was recorded but could not be retrieved.' },
-            500
-          );
-        }
-
-        const createdOrder = mapSupabaseOrderRow(createdRows[0]);
-        if (!createdOrder.deliveryZone) {
-          createdOrder.deliveryZone = validation.deliveryZone;
-        }
-        return jsonResponse({ success: true, order: createdOrder }, 201);
-      }
-
-      // Memory mode fallback
-      const mem = getMemoryStore();
-      if (body.idempotencyKey && mem.idempotencyKeys[body.idempotencyKey]) {
-        const existingNum = mem.idempotencyKeys[body.idempotencyKey];
-        const existing = mem.orders.find((o) => o.orderNumber === existingNum);
-        if (existing) {
-          return jsonResponse({ success: true, order: existing });
-        }
-      }
-
+      const store = await loadStoreFromSupabase(cfg, false);
       const validation = validateCartAgainstCatalog(
         body.items,
-        mem.products,
-        mem.settings,
+        store.products,
+        store.settings,
         body.deliveryZone
       );
+
       if (!validation.valid) {
         return jsonResponse(
-          { success: false, error: validation.errors[0] || 'Unable to place order.' },
+          {
+            success: false,
+            error: validation.errors[0] || 'Unable to validate items against live stock.',
+          },
           400
         );
-      }
-
-      const now = new Date().toISOString();
-      for (const item of validation.items) {
-        const prod = mem.products.find((p) => p.id === item.productId);
-        if (prod) {
-          prod.stock = Math.max(0, prod.stock - item.quantity);
-          prod.updatedAt = now;
-        }
       }
 
       const randomSuffix = Math.floor(1000 + Math.random() * 9000);
       const orderNumber = `FFP-${new Date().getFullYear()}-${randomSuffix}`;
       const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-      const newOrder: Order = {
-        id: orderId,
-        orderNumber,
+      const rpcPayloadWithZone = {
+        p_order_id: orderId,
+        p_order_number: orderNumber,
+        p_idempotency_key: body.idempotencyKey || null,
+        p_customer_name: body.customerName.trim(),
+        p_customer_phone: body.customerPhone.trim(),
+        p_customer_email: body.customerEmail?.trim() || null,
+        p_delivery_address: body.deliveryAddress.trim(),
+        p_city: body.city.trim(),
+        p_postal_code: body.postalCode?.trim() || null,
+        p_order_notes: body.orderNotes?.trim() || null,
+        p_checkout_source: checkoutSource,
+        p_items: validation.items.map((it) => ({
+          productId: it.productId,
+          size: it.size,
+          color: it.color,
+          quantity: it.quantity,
+        })),
+        p_delivery_zone: validation.deliveryZone,
+      };
+
+      let rpcRes: any;
+      try {
+        rpcRes = await supabaseRest<any>(cfg, '/rpc/create_verified_order', {
+          method: 'POST',
+          body: rpcPayloadWithZone,
+          userJwt: caller?.accessToken,
+          useServiceRole: !caller?.accessToken && Boolean(cfg.supabaseServiceKey),
+        });
+      } catch (rpcErr: any) {
+        // Fallback for older 12-argument create_verified_order without p_delivery_zone
+        if (rpcErr?.code === 'PGRST202' || String(rpcErr?.message || '').includes('create_verified_order')) {
+          const { p_delivery_zone: _omit, ...rpcPayload12 } = rpcPayloadWithZone;
+          rpcRes = await supabaseRest<any>(cfg, '/rpc/create_verified_order', {
+            method: 'POST',
+            body: rpcPayload12,
+            userJwt: caller?.accessToken,
+            useServiceRole: !caller?.accessToken && Boolean(cfg.supabaseServiceKey),
+          });
+        } else {
+          throw rpcErr;
+        }
+      }
+
+      const createdOrderId =
+        rpcRes && typeof rpcRes === 'object' && rpcRes.orderId
+          ? String(rpcRes.orderId)
+          : orderId;
+
+      if (cfg.supabaseServiceKey) {
+        const createdRows = await supabaseRest<any[]>(
+          cfg,
+          `/orders?select=*&id=eq.${encodeURIComponent(createdOrderId)}&limit=1`,
+          { useServiceRole: true }
+        );
+        if (createdRows[0]) {
+          return jsonResponse({ success: true, order: mapSupabaseOrderRow(createdRows[0]) }, 201);
+        }
+      }
+
+      const now = new Date().toISOString();
+      const constructedOrder: Order = {
+        id: createdOrderId,
+        orderNumber: String(rpcRes?.orderNumber || orderNumber),
         customerName: body.customerName.trim(),
         customerPhone: body.customerPhone.trim(),
         customerEmail: body.customerEmail?.trim() || '',
@@ -1332,203 +1466,281 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         city: body.city.trim(),
         postalCode: body.postalCode?.trim() || '',
         orderNotes: body.orderNotes?.trim() || '',
-        items: validation.items,
-        subtotal: validation.subtotal,
-        shippingFee: validation.shippingFee,
-        total: validation.total,
-        deliveryZone: validation.deliveryZone,
+        items: Array.isArray(rpcRes?.items) ? rpcRes.items : validation.items,
+        subtotal: Number(rpcRes?.subtotal ?? validation.subtotal),
+        shippingFee: Number(rpcRes?.shippingFee ?? validation.shippingFee),
+        total: Number(rpcRes?.total ?? validation.total),
+        deliveryZone: String(rpcRes?.deliveryZone || validation.deliveryZone),
         status: 'Pending',
         isDemo: false,
         checkoutSource,
-        history: [
-          {
-            status: 'Pending',
-            timestamp: now,
-            note: 'Order placed, verified against live inventory, and registered.',
-          },
-        ],
-        createdAt: now,
-        updatedAt: now,
+        history: Array.isArray(rpcRes?.history)
+          ? rpcRes.history
+          : [{ status: 'Pending', timestamp: now, note: 'Order verified and confirmed in database' }],
+        createdAt: String(rpcRes?.createdAt || now),
+        updatedAt: String(rpcRes?.updatedAt || now),
       };
 
-      mem.orders.unshift(newOrder);
-      if (body.idempotencyKey) {
-        mem.idempotencyKeys[body.idempotencyKey] = orderNumber;
-      }
-      return jsonResponse({ success: true, order: newOrder }, 201);
+      return jsonResponse({ success: true, order: constructedOrder }, 201);
     }
 
     // Masked public order lookup (omits PII such as phone, email, street address)
     if (path === '/api/orders/lookup' && method === 'GET') {
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse({ error: 'Database is not configured.' }, 503);
+      }
+
       const orderNumber = (url.searchParams.get('orderNumber') || '').trim().toUpperCase();
       if (!orderNumber) {
         return jsonResponse({ error: 'Order reference number is required.' }, 400);
       }
 
-      let found: Order | null = null;
-      if (cfg.supabaseConfigured) {
-        const rows = await supabaseRest<any[]>(
-          cfg,
-          `/orders?select=*&order_number=eq.${encodeURIComponent(orderNumber)}&limit=1`
-        );
-        if (rows[0]) found = mapSupabaseOrderRow(rows[0]);
-      } else {
-        const mem = getMemoryStore();
-        found = mem.orders.find((o) => o.orderNumber.toUpperCase() === orderNumber) || null;
+      try {
+        const masked = await supabaseRest<Order | null>(cfg, '/rpc/lookup_order_status', {
+          method: 'POST',
+          body: { p_order_number: orderNumber },
+          useServiceRole: Boolean(cfg.supabaseServiceKey),
+        });
+        if (!masked) {
+          return jsonResponse({ error: 'No order found matching that order reference.' }, 404);
+        }
+        return jsonResponse({ order: masked });
+      } catch (err: any) {
+        if (cfg.supabaseServiceKey) {
+          const rows = await supabaseRest<any[]>(
+            cfg,
+            `/orders?select=*&order_number=eq.${encodeURIComponent(orderNumber)}&limit=1`,
+            { useServiceRole: true }
+          );
+          if (!rows[0]) {
+            return jsonResponse({ error: 'No order found matching that order reference.' }, 404);
+          }
+          const found = mapSupabaseOrderRow(rows[0]);
+          return jsonResponse({
+            order: {
+              ...found,
+              customerName: maskCustomerName(found.customerName),
+              customerPhone: '',
+              customerEmail: '',
+              deliveryAddress: '',
+              postalCode: '',
+              orderNotes: '',
+            } satisfies Order,
+          });
+        }
+        throw err;
       }
-
-      if (!found) {
-        return jsonResponse({ error: 'No order found matching that order reference.' }, 404);
-      }
-
-      return jsonResponse({
-        order: {
-          id: found.id,
-          orderNumber: found.orderNumber,
-          customerName: maskCustomerName(found.customerName),
-          customerPhone: '',
-          customerEmail: '',
-          deliveryAddress: '',
-          city: found.city,
-          postalCode: '',
-          orderNotes: '',
-          items: found.items,
-          subtotal: found.subtotal,
-          shippingFee: found.shippingFee,
-          total: found.total,
-          status: found.status,
-          deliveryZone: found.deliveryZone,
-          isDemo: found.isDemo,
-          checkoutSource: found.checkoutSource,
-          history: found.history,
-          createdAt: found.createdAt,
-          updatedAt: found.updatedAt,
-        } satisfies Order,
-      });
     }
 
     // ------------------------------------------------------------------
-    // 4. ADMIN AUTHENTICATION & FIRST-RUN SETUP
+    // 4. USERNAME & PASSWORD ADMIN AUTHENTICATION ENDPOINTS
     // ------------------------------------------------------------------
     if (path === '/api/admin/status' && method === 'GET') {
-      let existingAdmin: { username: string } | null = null;
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse({
+          needsSetup: false,
+          authMode: 'username-password',
+          storageMode: 'unconfigured',
+          supabaseConfigured: false,
+          hasTables: false,
+          connectionError:
+            cfg.supabaseUrlError ||
+            'Supabase URL and API keys are not configured on the server.',
+        });
+      }
+
       let hasTables = true;
+      let hasAdmin = false;
       let connectionError: string | undefined;
 
       try {
-        existingAdmin = await getAdminRecord(cfg);
+        await supabaseRest(cfg, '/website_settings?select=shop_name&limit=1', {
+          useServiceRole: Boolean(cfg.supabaseServiceKey),
+        });
+
+        if (cfg.supabaseServiceKey) {
+          hasAdmin = await maybeSeedBootstrapAdmin(cfg);
+        } else {
+          const authStatus = await supabaseRest<{ hasAdmin?: boolean }>(
+            cfg,
+            '/rpc/get_admin_auth_status',
+            { method: 'POST', body: {}, useServiceRole: false }
+          );
+          hasAdmin = Boolean(authStatus?.hasAdmin);
+        }
       } catch (err: any) {
         const missingTable =
           err?.code === '42P01' ||
           err?.code === 'PGRST205' ||
           String(err?.message || '').includes('does not exist');
+        const missingRpc =
+          err?.code === 'PGRST202' ||
+          String(err?.message || '').includes('get_admin_auth_status');
+
         if (missingTable) {
           hasTables = false;
+        } else if (missingRpc) {
+          hasAdmin = true; // Do not prompt setup when migration 005 hasn't run yet
+          connectionError =
+            'Run supabase/migrations/005_restore_username_auth.sql in Supabase SQL Editor (or add SUPABASE_SERVICE_ROLE_KEY in Worker secrets) to enable username & password admin login.';
         } else {
           connectionError = err?.message || 'Unable to reach Supabase.';
         }
       }
 
-      const needsSetup = !existingAdmin && !cfg.bootstrapPassword;
+      const hasBootstrapEnv = Boolean(cfg.bootstrapUsername && cfg.bootstrapPassword);
       return jsonResponse({
-        needsSetup,
-        hasAdmin: Boolean(existingAdmin),
-        hasBootstrapEnv: Boolean(cfg.bootstrapPassword),
-        storageMode: cfg.supabaseConfigured ? 'supabase' : 'memory',
-        supabaseConfigured: cfg.supabaseConfigured,
+        needsSetup: !connectionError && hasTables && !hasAdmin && !hasBootstrapEnv,
+        authMode: 'username-password',
+        storageMode: 'supabase',
+        supabaseConfigured: true,
         hasTables,
         connectionError,
       });
     }
 
     if (path === '/api/admin/setup' && method === 'POST') {
-      const body = await parseJsonBody<{ username?: string; password?: string }>(request);
-      if (!body) return jsonResponse({ success: false, error: 'Invalid request body.' }, 400);
-
-      const username = (body.username || '').trim();
-      const password = (body.password || '').trim();
-
-      if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      if (!verifyAdminMutationOrigin(request)) {
+        return jsonResponse({ success: false, error: 'Cross-origin request rejected.' }, 403);
+      }
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse({ success: false, error: 'Supabase is not configured.' }, 503);
+      }
+      if (cfg.bootstrapUsername && cfg.bootstrapPassword) {
         return jsonResponse(
           {
             success: false,
-            error: 'Username must be at least 3 characters using letters, numbers, dots, underscores, or hyphens.',
+            error: 'Initial setup is disabled when environment bootstrap credentials are configured.',
           },
+          409
+        );
+      }
+
+      const body = await parseJsonBody<{ username?: string; password?: string }>(request);
+      const cleanUsername = (body?.username || '').trim();
+      const cleanPassword = body?.password || '';
+
+      if (cleanUsername.length < 3) {
+        return jsonResponse(
+          { success: false, error: 'Administrator ID must be at least 3 characters.' },
           400
         );
       }
-      if (password.length < 8) {
+      if (cleanPassword.length < 8) {
         return jsonResponse(
           { success: false, error: 'Password must be at least 8 characters long.' },
           400
         );
       }
 
-      const existing = await getAdminRecord(cfg);
-      if (existing || cfg.bootstrapPassword) {
+      if (cfg.supabaseServiceKey) {
+        const existingAdmins = await supabaseRest<AdminUserRow[]>(
+          cfg,
+          '/admin_users?select=id&role=in.(admin,super_admin)&limit=1',
+          { useServiceRole: true }
+        );
+        if (existingAdmins.length > 0) {
+          return jsonResponse(
+            { success: false, error: 'An administrator account already exists. Please sign in.' },
+            409
+          );
+        }
+
+        const passwordHash = await hashPasswordPbkdf2(cleanPassword);
+        const inserted = await supabaseRest<AdminUserRow[]>(cfg, '/admin_users', {
+          method: 'POST',
+          prefer: 'return=representation',
+          body: {
+            username: cleanUsername,
+            password_hash: passwordHash,
+            role: 'admin',
+            must_change_password: false,
+            last_login_at: new Date().toISOString(),
+          },
+          useServiceRole: true,
+        });
+        const created = inserted[0];
+        const sessionToken = await createServiceAdminSession(cfg, created);
         return jsonResponse(
-          { success: false, error: 'Administrator account is already initialized. Please sign in.' },
-          409
+          {
+            success: true,
+            user: {
+              id: String(created.id),
+              username: String(created.username),
+              role: created.role === 'super_admin' ? 'super_admin' : 'admin',
+              mustChangePassword: false,
+            },
+          },
+          200,
+          { 'Set-Cookie': buildAdminSessionCookie(sessionToken, request) }
         );
       }
 
-      const passwordHash = await hashPassword(password);
-      await saveAdminRecord(cfg, {
-        username,
-        passwordHash,
-        mustChangePassword: false,
+      const rpcRes = await supabaseRest<{
+        success?: boolean;
+        error?: string;
+        sessionToken?: string;
+        user?: { id?: string; username: string; role: 'admin' | 'super_admin'; mustChangePassword: boolean };
+      }>(cfg, '/rpc/setup_initial_admin', {
+        method: 'POST',
+        body: { p_username: cleanUsername, p_password: cleanPassword },
+        useServiceRole: false,
       });
 
-      const token = await signAdminToken(
-        {
-          u: username,
-          r: 'admin',
-          mcp: false,
-          exp: Date.now() + 12 * 3600 * 1000,
-        },
-        cfg.sessionSecret
+      if (!rpcRes?.success || !rpcRes.sessionToken || !rpcRes.user) {
+        const statusCode = String(rpcRes?.error || '').toLowerCase().includes('already exists')
+          ? 409
+          : 400;
+        return jsonResponse(
+          { success: false, error: rpcRes?.error || 'Unable to complete initial setup.' },
+          statusCode
+        );
+      }
+
+      return jsonResponse(
+        { success: true, user: rpcRes.user },
+        200,
+        { 'Set-Cookie': buildAdminSessionCookie(rpcRes.sessionToken, request) }
       );
-
-      return jsonResponse({
-        success: true,
-        token,
-        user: { username, role: 'admin' as const, mustChangePassword: false },
-      });
     }
 
     if (path === '/api/admin/login' && method === 'POST') {
+      if (!verifyAdminMutationOrigin(request)) {
+        return jsonResponse({ success: false, error: 'Cross-origin request rejected.' }, 403);
+      }
+      if (!cfg.supabaseServerReady) {
+        return jsonResponse(
+          {
+            success: false,
+            error: cfg.supabaseUrlError || 'Supabase is not configured on the server.',
+          },
+          503
+        );
+      }
+
       const body = await parseJsonBody<{ username?: string; password?: string }>(request);
-      if (!body) return jsonResponse({ success: false, error: 'Invalid request body.' }, 400);
+      const cleanUsername = (body?.username || '').trim();
+      const cleanPassword = body?.password || '';
 
-      const cleanUser = (body.username || '').trim();
-      const cleanPass = (body.password || '').trim();
-
-      if (!cleanUser || !cleanPass) {
+      if (!cleanUsername || !cleanPassword) {
         return jsonResponse(
           { success: false, error: 'Please enter both Administrator ID and Password.' },
           400
         );
       }
 
-      let adminRec = await getAdminRecord(cfg);
+      if (cfg.supabaseServiceKey) {
+        await maybeSeedBootstrapAdmin(cfg);
+        const rows = await supabaseRest<AdminUserRow[]>(
+          cfg,
+          '/admin_users?select=id,auth_user_id,username,email,password_hash,role,must_change_password&role=in.(admin,super_admin)',
+          { useServiceRole: true }
+        );
+        const match = rows.find(
+          (r) => String(r.username || '').trim().toLowerCase() === cleanUsername.toLowerCase()
+        );
 
-      // Provision initial admin from server environment variables on first login
-      if (!adminRec) {
-        if (!cfg.bootstrapPassword) {
-          return jsonResponse(
-            {
-              success: false,
-              needsSetup: true,
-              error: 'No administrator account is configured yet. Complete initial administrator setup.',
-            },
-            401
-          );
-        }
-
-        if (
-          cleanUser.toLowerCase() !== cfg.bootstrapUsername.toLowerCase() ||
-          cleanPass !== cfg.bootstrapPassword
-        ) {
+        if (!match) {
           return jsonResponse(
             {
               success: false,
@@ -1538,68 +1750,146 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           );
         }
 
-        const hash = await hashPassword(cleanPass);
-        await saveAdminRecord(cfg, {
-          username: cfg.bootstrapUsername,
-          passwordHash: hash,
-          mustChangePassword: false,
-        });
-        adminRec = await getAdminRecord(cfg);
-      }
+        const passwordOk = await verifyAdminPassword(cfg, cleanPassword, match);
+        if (!passwordOk) {
+          return jsonResponse(
+            {
+              success: false,
+              error: 'Invalid administrator credentials. Please check your ID and Password.',
+            },
+            401
+          );
+        }
 
-      if (!adminRec) {
+        const now = new Date().toISOString();
+        await supabaseRest(cfg, `/admin_users?id=eq.${encodeURIComponent(match.id)}`, {
+          method: 'PATCH',
+          prefer: 'return=minimal',
+          body: { last_login_at: now, updated_at: now },
+          useServiceRole: true,
+        }).catch(() => {});
+
+        const sessionToken = await createServiceAdminSession(cfg, match);
         return jsonResponse(
-          { success: false, error: 'Unable to initialize administrator record.' },
-          500
+          {
+            success: true,
+            user: {
+              id: String(match.id),
+              username: String(match.username),
+              role: match.role === 'super_admin' ? 'super_admin' : 'admin',
+              mustChangePassword: Boolean(match.must_change_password),
+            },
+          },
+          200,
+          { 'Set-Cookie': buildAdminSessionCookie(sessionToken, request) }
         );
       }
 
-      const userMatch = cleanUser.toLowerCase() === adminRec.username.toLowerCase();
-      const passMatch = await verifyPassword(cleanPass, adminRec.passwordHash);
+      // Mode B: Anon/Publishable key via Migration 005 RPC (preserves existing password hashes)
+      let rpcRes: {
+        success?: boolean;
+        error?: string;
+        sessionToken?: string;
+        user?: { id?: string; username: string; role: 'admin' | 'super_admin'; mustChangePassword: boolean };
+      };
+      try {
+        rpcRes = await supabaseRest(cfg, '/rpc/login_admin_with_username', {
+          method: 'POST',
+          body: { p_username: cleanUsername, p_password: cleanPassword },
+          useServiceRole: false,
+        });
+      } catch (err: any) {
+        if (err?.code === 'PGRST202' || String(err?.message || '').includes('login_admin_with_username')) {
+          return jsonResponse(
+            {
+              success: false,
+              error:
+                'Run supabase/migrations/005_restore_username_auth.sql in Supabase SQL Editor (or add SUPABASE_SERVICE_ROLE_KEY in Worker secrets) to log in with username & password.',
+            },
+            503
+          );
+        }
+        throw err;
+      }
 
-      if (!userMatch || !passMatch) {
+      if (!rpcRes?.success || !rpcRes.sessionToken || !rpcRes.user) {
         return jsonResponse(
           {
             success: false,
-            error: 'Invalid administrator credentials. Please check your ID and Password.',
+            error:
+              rpcRes?.error ||
+              'Invalid administrator credentials. Please check your ID and Password.',
           },
           401
         );
       }
 
-      const token = await signAdminToken(
-        {
-          u: adminRec.username,
-          r: 'admin',
-          mcp: adminRec.mustChangePassword,
-          exp: Date.now() + 12 * 3600 * 1000,
-        },
-        cfg.sessionSecret
+      return jsonResponse(
+        { success: true, user: rpcRes.user },
+        200,
+        { 'Set-Cookie': buildAdminSessionCookie(rpcRes.sessionToken, request) }
       );
+    }
 
-      return jsonResponse({
-        success: true,
-        token,
-        user: {
-          username: adminRec.username,
-          role: 'admin' as const,
-          mustChangePassword: adminRec.mustChangePassword,
-        },
-      });
+    if (path === '/api/admin/logout' && method === 'POST') {
+      if (!verifyAdminMutationOrigin(request)) {
+        return jsonResponse({ success: false, error: 'Cross-origin request rejected.' }, 403);
+      }
+      const token = extractAdminSessionToken(request);
+      if (token && cfg.supabaseServerReady) {
+        try {
+          if (cfg.supabaseServiceKey && !token.startsWith('v2.')) {
+            const tokenHash = await sha256Hex(token);
+            await supabaseRest(
+              cfg,
+              `/admin_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+              { method: 'DELETE', prefer: 'return=minimal', useServiceRole: true }
+            );
+          } else if (!cfg.supabaseServiceKey) {
+            await supabaseRest(cfg, '/rpc/logout_admin_session_token', {
+              method: 'POST',
+              body: { p_token: token },
+              useServiceRole: false,
+            });
+          }
+        } catch {
+          // ignore cleanup failures on logout
+        }
+      }
+
+      return jsonResponse(
+        { success: true },
+        200,
+        { 'Set-Cookie': clearAdminSessionCookie(request) }
+      );
     }
 
     if (path === '/api/admin/session' && method === 'GET') {
       const auth = await requireAdmin(request, cfg);
       if (auth instanceof Response) return auth;
-      return jsonResponse({ valid: true, user: auth });
+      return jsonResponse({
+        valid: true,
+        user: {
+          id: auth.id,
+          username: auth.username,
+          role: auth.role,
+          mustChangePassword: auth.mustChangePassword,
+        },
+      });
     }
 
     // ------------------------------------------------------------------
-    // 5. PROTECTED ADMIN ROUTES (Bearer Token Required)
+    // 5. PROTECTED ADMIN ROUTES (Verified Admin Session Required)
     // ------------------------------------------------------------------
     if (path.startsWith('/api/admin/')) {
+      if (method !== 'GET' && method !== 'HEAD' && !verifyAdminMutationOrigin(request)) {
+        return jsonResponse({ error: 'Cross-origin request rejected.' }, 403);
+      }
+
       const auth = await requireAdmin(request, cfg);
       if (auth instanceof Response) return auth;
+
+      const useServiceRole = Boolean(cfg.supabaseServiceKey);
 
       if (path === '/api/admin/change-password' && method === 'POST') {
         const body = await parseJsonBody<{
@@ -1607,74 +1897,140 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           newPassword?: string;
           newUsername?: string;
         }>(request);
-        if (!body) return jsonResponse({ success: false, error: 'Invalid request body.' }, 400);
 
-        const currentPassword = (body.currentPassword || '').trim();
-        const newPassword = (body.newPassword || '').trim();
-        const newUsername = (body.newUsername || '').trim();
+        const currentPassword = body?.currentPassword || '';
+        const newPassword = (body?.newPassword || '').trim();
+        const newUsername = (body?.newUsername || '').trim();
 
-        const adminRec = await getAdminRecord(cfg);
-        if (!adminRec) {
-          return jsonResponse({ success: false, error: 'Administrator account not found.' }, 404);
+        if (!currentPassword) {
+          return jsonResponse({ success: false, error: 'Current password is required.' }, 400);
         }
-
-        const matches = await verifyPassword(currentPassword, adminRec.passwordHash);
-        if (!matches) {
-          return jsonResponse({ success: false, error: 'Current password does not match.' }, 400);
+        if (!newPassword && !newUsername) {
+          return jsonResponse(
+            { success: false, error: 'Enter a new username, a new password, or both.' },
+            400
+          );
         }
-
-        if (newPassword.length < 8) {
+        if (newUsername && newUsername.length < 3) {
+          return jsonResponse(
+            { success: false, error: 'Administrator ID must be at least 3 characters.' },
+            400
+          );
+        }
+        if (newPassword && newPassword.length < 8) {
           return jsonResponse(
             { success: false, error: 'New password must be at least 8 characters long.' },
             400
           );
         }
-        if (newUsername && (newUsername.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(newUsername))) {
+
+        if (useServiceRole) {
+          const rows = await supabaseRest<AdminUserRow[]>(
+            cfg,
+            `/admin_users?select=id,auth_user_id,username,email,password_hash,role,must_change_password&id=eq.${encodeURIComponent(
+              auth.id
+            )}&limit=1`,
+            { useServiceRole: true }
+          );
+          const adminRow = rows[0];
+          if (!adminRow) {
+            return jsonResponse({ success: false, error: 'Administrator record not found.' }, 404);
+          }
+
+          const currentValid = await verifyAdminPassword(cfg, currentPassword, adminRow);
+          if (!currentValid) {
+            return jsonResponse({ success: false, error: 'Current password is incorrect.' }, 401);
+          }
+
+          const nextUsername = newUsername || adminRow.username;
+          const nextHash = newPassword
+            ? await hashPasswordPbkdf2(newPassword)
+            : adminRow.password_hash;
+          const now = new Date().toISOString();
+
+          try {
+            await supabaseRest(cfg, `/admin_users?id=eq.${encodeURIComponent(adminRow.id)}`, {
+              method: 'PATCH',
+              prefer: 'return=minimal',
+              body: {
+                username: nextUsername,
+                password_hash: nextHash,
+                must_change_password: false,
+                updated_at: now,
+              },
+              useServiceRole: true,
+            });
+          } catch (updErr: any) {
+            if (updErr?.code === '23505') {
+              return jsonResponse(
+                { success: false, error: 'That administrator username is already in use.' },
+                409
+              );
+            }
+            throw updErr;
+          }
+
+          // Issue fresh session cookie if using HMAC fallback so credential hash update stays valid
+          const updatedRow: AdminUserRow = {
+            ...adminRow,
+            username: nextUsername,
+            password_hash: nextHash,
+            must_change_password: false,
+          };
+          let extraHeaders: Record<string, string> | undefined;
+          if (auth.sessionToken.startsWith('v2.') && cfg.sessionSecret) {
+            const refreshedToken = await createServiceAdminSession(cfg, updatedRow);
+            extraHeaders = { 'Set-Cookie': buildAdminSessionCookie(refreshedToken, request) };
+          }
+
           return jsonResponse(
-            { success: false, error: 'Invalid username format.' },
-            400
+            {
+              success: true,
+              user: {
+                id: String(updatedRow.id),
+                username: nextUsername,
+                role: updatedRow.role === 'super_admin' ? 'super_admin' : 'admin',
+                mustChangePassword: false,
+              },
+            },
+            200,
+            extraHeaders
           );
         }
 
-        const nextUsername = newUsername || adminRec.username;
-        const nextHash = await hashPassword(newPassword);
-        await saveAdminRecord(cfg, {
-          id: adminRec.id,
-          username: nextUsername,
-          passwordHash: nextHash,
-          mustChangePassword: false,
-        });
-
-        const nextToken = await signAdminToken(
-          {
-            u: nextUsername,
-            r: 'admin',
-            mcp: false,
-            exp: Date.now() + 12 * 3600 * 1000,
+        const rpcRes = await supabaseRest<{
+          success?: boolean;
+          error?: string;
+          user?: { id?: string; username: string; role: 'admin' | 'super_admin'; mustChangePassword: boolean };
+        }>(cfg, '/rpc/change_admin_credentials_with_token', {
+          method: 'POST',
+          body: {
+            p_token: auth.sessionToken,
+            p_current_password: currentPassword,
+            p_new_password: newPassword || null,
+            p_new_username: newUsername || null,
           },
-          cfg.sessionSecret
-        );
-
-        return jsonResponse({
-          success: true,
-          token: nextToken,
-          user: { username: nextUsername, role: 'admin' as const, mustChangePassword: false },
+          useServiceRole: false,
         });
+
+        if (!rpcRes?.success || !rpcRes.user) {
+          return jsonResponse(
+            { success: false, error: rpcRes?.error || 'Failed to update credentials.' },
+            rpcRes?.error?.toLowerCase().includes('incorrect') ? 401 : 400
+          );
+        }
+
+        return jsonResponse({ success: true, user: rpcRes.user });
       }
 
       if (path === '/api/admin/dashboard' && method === 'GET') {
-        const store = await loadStoreFromBackend(cfg, true);
-        let orders: Order[] = [];
-
-        if (cfg.supabaseConfigured) {
-          const orderRows = await supabaseRest<any[]>(
-            cfg,
-            '/orders?select=*&order=created_at.desc'
-          );
-          orders = orderRows.map(mapSupabaseOrderRow);
-        } else {
-          orders = getMemoryStore().orders;
-        }
+        const store = await loadStoreFromSupabase(cfg, true, auth.sessionToken);
+        const orderRows = await supabaseRest<any[]>(
+          cfg,
+          '/orders?select=*&order=created_at.desc',
+          { adminSessionToken: auth.sessionToken, useServiceRole }
+        );
+        const orders = orderRows.map(mapSupabaseOrderRow);
 
         return jsonResponse({
           settings: store.settings,
@@ -1682,7 +2038,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           products: store.products,
           orders,
           statistics: computeStatistics(store.products, orders),
-          storageMode: store.source,
+          storageMode: 'supabase',
         });
       }
 
@@ -1690,7 +2046,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         const body = await parseJsonBody<Partial<WebsiteSettings>>(request);
         if (!body) return jsonResponse({ error: 'Invalid JSON body.' }, 400);
 
-        const current = await loadStoreFromBackend(cfg, true);
+        const current = await loadStoreFromSupabase(cfg, true, auth.sessionToken);
         const merged: WebsiteSettings = {
           ...current.settings,
           ...body,
@@ -1720,48 +2076,17 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         merged.facebookUrl = sanitizeLinkUrl(merged.facebookUrl, '');
         merged.pinterestUrl = sanitizeLinkUrl(merged.pinterestUrl, '');
 
-        if (cfg.supabaseConfigured) {
-          const payload = buildSettingsDbPayload(merged);
-          try {
-            const rows = await supabaseRest<any[]>(cfg, '/website_settings?on_conflict=id', {
-              method: 'POST',
-              prefer: 'resolution=merge-duplicates,return=representation',
-              body: payload,
-            });
-            return jsonResponse({
-              settings: rows[0] ? mapSupabaseSettingsRow(rows[0]) : merged,
-            });
-          } catch (err: any) {
-            // Backward compatibility if column enable_delivery_fee hasn't been added via migration 002
-            const isMissingDeliveryCols =
-              err?.code === 'PGRST204' ||
-              String(err?.message || '').includes('enable_delivery_fee') ||
-              String(err?.message || '').includes('delivery_fee_in_dhaka');
-            if (!isMissingDeliveryCols) throw err;
-
-            const {
-              enable_delivery_fee: _1,
-              delivery_fee_in_dhaka: _2,
-              delivery_fee_out_of_dhaka: _3,
-              delivery_in_dhaka_label: _4,
-              delivery_out_of_dhaka_label: _5,
-              ...legacyPayload
-            } = payload;
-            await supabaseRest(cfg, '/website_settings?on_conflict=id', {
-              method: 'POST',
-              prefer: 'resolution=merge-duplicates,return=minimal',
-              body: legacyPayload,
-            });
-            return jsonResponse({
-              settings: merged,
-              warning:
-                'Saved core settings, but migration 002 is needed in Supabase to persist custom delivery zone columns.',
-            });
-          }
-        }
-
-        getMemoryStore().settings = merged;
-        return jsonResponse({ settings: merged });
+        const payload = buildSettingsDbPayload(merged);
+        const rows = await supabaseRest<any[]>(cfg, '/website_settings?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=representation',
+          body: payload,
+          adminSessionToken: auth.sessionToken,
+          useServiceRole,
+        });
+        return jsonResponse({
+          settings: rows[0] ? mapSupabaseSettingsRow(rows[0]) : merged,
+        });
       }
 
       if (path === '/api/admin/products' && method === 'POST') {
@@ -1772,7 +2097,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         }
 
         const now = new Date().toISOString();
-        const existingProducts = (await loadStoreFromBackend(cfg, true)).products;
+        const existingProducts = (await loadStoreFromSupabase(cfg, true, auth.sessionToken)).products;
         const existing = body.id ? existingProducts.find((p) => p.id === body.id) : undefined;
 
         const cleanImages = (Array.isArray(body.images) ? body.images : existing?.images || [])
@@ -1780,7 +2105,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           .filter(Boolean);
 
         const productToSave: Product = {
-          id: existing?.id || `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: existing?.id || '',
           name: body.name.trim(),
           sku: (body.sku || existing?.sku || `FFP-${Date.now().toString().slice(-4)}`).trim(),
           description: body.description ?? existing?.description ?? '',
@@ -1793,8 +2118,8 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
               : existing?.originalPrice ?? null,
           images: cleanImages.length > 0 ? cleanImages : [HERO_IMAGE],
           categoryIds: Array.isArray(body.categoryIds)
-            ? body.categoryIds
-            : existing?.categoryIds || ['cat-mens'],
+            ? body.categoryIds.map(String)
+            : existing?.categoryIds || [],
           sizes:
             Array.isArray(body.sizes) && body.sizes.length > 0
               ? body.sizes
@@ -1813,57 +2138,67 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           updatedAt: now,
         };
 
-        if (cfg.supabaseConfigured) {
-          if (existing) {
-            const rows = await supabaseRest<any[]>(
-              cfg,
-              `/products?id=eq.${encodeURIComponent(existing.id)}`,
-              {
-                method: 'PATCH',
-                prefer: 'return=representation',
-                body: buildProductDbPayload(productToSave, true),
-              }
-            );
-            return jsonResponse({
-              product: rows[0] ? mapSupabaseProductRow(rows[0]) : productToSave,
-            });
-          }
+        if (existing) {
+          const rows = await supabaseRest<any[]>(
+            cfg,
+            `/products?id=eq.${encodeURIComponent(existing.id)}`,
+            {
+              method: 'PATCH',
+              prefer: 'return=representation',
+              body: buildProductDbPayload(productToSave, true),
+              adminSessionToken: auth.sessionToken,
+              useServiceRole,
+            }
+          );
+          return jsonResponse({
+            product: rows[0] ? mapSupabaseProductRow(rows[0]) : { ...productToSave, id: existing.id },
+          });
+        }
 
-          const isNumericPk = await detectNumericPkSchema(cfg);
-          const rows = await supabaseRest<any[]>(cfg, '/products', {
+        const isNumericPk = await detectNumericPkSchema(cfg, auth.sessionToken);
+        const generatedId = `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        let rows: any[];
+        try {
+          rows = await supabaseRest<any[]>(cfg, '/products', {
             method: 'POST',
             prefer: 'return=representation',
-            body: buildProductDbPayload(productToSave, isNumericPk),
+            body: buildProductDbPayload(
+              { ...productToSave, id: isNumericPk ? '' : generatedId },
+              isNumericPk
+            ),
+            adminSessionToken: auth.sessionToken,
+            useServiceRole,
           });
-          return jsonResponse({
-            product: rows[0] ? mapSupabaseProductRow(rows[0]) : productToSave,
+        } catch (insertErr: any) {
+          const isBigintErr =
+            !isNumericPk &&
+            (insertErr?.code === '22P02' ||
+              String(insertErr?.message || '').toLowerCase().includes('bigint'));
+          if (!isBigintErr) throw insertErr;
+          numericSchemaCache.set(cfg.supabaseUrl, true);
+          rows = await supabaseRest<any[]>(cfg, '/products', {
+            method: 'POST',
+            prefer: 'return=representation',
+            body: buildProductDbPayload({ ...productToSave, id: '' }, true),
+            adminSessionToken: auth.sessionToken,
+            useServiceRole,
           });
         }
-
-        const mem = getMemoryStore();
-        const idx = mem.products.findIndex((p) => p.id === productToSave.id);
-        if (idx > -1) {
-          mem.products[idx] = productToSave;
-        } else {
-          mem.products.unshift(productToSave);
-        }
-        return jsonResponse({ product: productToSave });
+        return jsonResponse({
+          product: rows[0] ? mapSupabaseProductRow(rows[0]) : productToSave,
+        });
       }
 
       if (path.startsWith('/api/admin/products/') && method === 'DELETE') {
         const productId = decodeURIComponent(path.slice('/api/admin/products/'.length));
         if (!productId) return jsonResponse({ error: 'Product ID is required.' }, 400);
 
-        if (cfg.supabaseConfigured) {
-          await supabaseRest(cfg, `/products?id=eq.${encodeURIComponent(productId)}`, {
-            method: 'DELETE',
-            prefer: 'return=minimal',
-          });
-          return jsonResponse({ success: true });
-        }
-
-        const mem = getMemoryStore();
-        mem.products = mem.products.filter((p) => p.id !== productId);
+        await supabaseRest(cfg, `/products?id=eq.${encodeURIComponent(productId)}`, {
+          method: 'DELETE',
+          prefer: 'return=minimal',
+          adminSessionToken: auth.sessionToken,
+          useServiceRole,
+        });
         return jsonResponse({ success: true });
       }
 
@@ -1874,7 +2209,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           return jsonResponse({ error: 'Category name is required.' }, 400);
         }
 
-        const store = await loadStoreFromBackend(cfg, true);
+        const store = await loadStoreFromSupabase(cfg, true, auth.sessionToken);
         const existing = body.id ? store.categories.find((c) => c.id === body.id) : undefined;
         const name = body.name.trim();
         const slug =
@@ -1897,41 +2232,51 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           featured: body.featured ?? existing?.featured ?? true,
         };
 
-        if (cfg.supabaseConfigured) {
-          if (existing) {
-            const rows = await supabaseRest<any[]>(
-              cfg,
-              `/categories?id=eq.${encodeURIComponent(existing.id)}`,
-              {
-                method: 'PATCH',
-                prefer: 'return=representation',
-                body: buildCategoryDbPayload(categoryToSave, true),
-              }
-            );
-            return jsonResponse({
-              category: rows[0] ? mapSupabaseCategoryRow(rows[0]) : categoryToSave,
-            });
-          }
-
-          const isNumericPk = await detectNumericPkSchema(cfg);
-          const rows = await supabaseRest<any[]>(cfg, '/categories', {
-            method: 'POST',
-            prefer: 'return=representation',
-            body: buildCategoryDbPayload(categoryToSave, isNumericPk),
-          });
+        if (existing) {
+          const rows = await supabaseRest<any[]>(
+            cfg,
+            `/categories?id=eq.${encodeURIComponent(existing.id)}`,
+            {
+              method: 'PATCH',
+              prefer: 'return=representation',
+              body: buildCategoryDbPayload(categoryToSave, true),
+              adminSessionToken: auth.sessionToken,
+              useServiceRole,
+            }
+          );
           return jsonResponse({
             category: rows[0] ? mapSupabaseCategoryRow(rows[0]) : categoryToSave,
           });
         }
 
-        const mem = getMemoryStore();
-        const idx = mem.categories.findIndex((c) => c.id === categoryToSave.id);
-        if (idx > -1) {
-          mem.categories[idx] = categoryToSave;
-        } else {
-          mem.categories.push(categoryToSave);
+        const isNumericPk = await detectNumericPkSchema(cfg, auth.sessionToken);
+        let rows: any[];
+        try {
+          rows = await supabaseRest<any[]>(cfg, '/categories', {
+            method: 'POST',
+            prefer: 'return=representation',
+            body: buildCategoryDbPayload(categoryToSave, isNumericPk),
+            adminSessionToken: auth.sessionToken,
+            useServiceRole,
+          });
+        } catch (insertErr: any) {
+          const isBigintErr =
+            !isNumericPk &&
+            (insertErr?.code === '22P02' ||
+              String(insertErr?.message || '').toLowerCase().includes('bigint'));
+          if (!isBigintErr) throw insertErr;
+          numericSchemaCache.set(cfg.supabaseUrl, true);
+          rows = await supabaseRest<any[]>(cfg, '/categories', {
+            method: 'POST',
+            prefer: 'return=representation',
+            body: buildCategoryDbPayload(categoryToSave, true),
+            adminSessionToken: auth.sessionToken,
+            useServiceRole,
+          });
         }
-        return jsonResponse({ category: categoryToSave });
+        return jsonResponse({
+          category: rows[0] ? mapSupabaseCategoryRow(rows[0]) : categoryToSave,
+        });
       }
 
       if (path === '/api/admin/categories/reorder' && method === 'POST') {
@@ -1940,25 +2285,18 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           return jsonResponse({ error: 'categoryIds array is required.' }, 400);
         }
 
-        if (cfg.supabaseConfigured) {
-          const now = new Date().toISOString();
-          await Promise.all(
-            body.categoryIds.map((id, idx) =>
-              supabaseRest(cfg, `/categories?id=eq.${encodeURIComponent(id)}`, {
-                method: 'PATCH',
-                prefer: 'return=minimal',
-                body: { display_order: idx + 1, updated_at: now },
-              })
-            )
-          );
-          return jsonResponse({ success: true });
-        }
-
-        const mem = getMemoryStore();
-        body.categoryIds.forEach((id, idx) => {
-          const cat = mem.categories.find((c) => c.id === id);
-          if (cat) cat.displayOrder = idx + 1;
-        });
+        const now = new Date().toISOString();
+        await Promise.all(
+          body.categoryIds.map((id, idx) =>
+            supabaseRest(cfg, `/categories?id=eq.${encodeURIComponent(id)}`, {
+              method: 'PATCH',
+              prefer: 'return=minimal',
+              body: { display_order: idx + 1, updated_at: now },
+              adminSessionToken: auth.sessionToken,
+              useServiceRole,
+            })
+          )
+        );
         return jsonResponse({ success: true });
       }
 
@@ -1967,45 +2305,31 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         const body = (await parseJsonBody<{ reassignToId?: string }>(request)) || {};
         const reassignToId = body.reassignToId;
 
-        if (cfg.supabaseConfigured) {
-          const store = await loadStoreFromBackend(cfg, true);
-          const affected = store.products.filter((p) => p.categoryIds.includes(categoryId));
-          const now = new Date().toISOString();
+        const store = await loadStoreFromSupabase(cfg, true, auth.sessionToken);
+        const affected = store.products.filter((p) => p.categoryIds.includes(categoryId));
+        const now = new Date().toISOString();
 
-          await Promise.all(
-            affected.map((p) => {
-              let nextIds = p.categoryIds.filter((cid) => cid !== categoryId);
-              if (reassignToId && reassignToId !== 'none' && !nextIds.includes(reassignToId)) {
-                nextIds = [...nextIds, reassignToId];
-              }
-              return supabaseRest(cfg, `/products?id=eq.${encodeURIComponent(p.id)}`, {
-                method: 'PATCH',
-                prefer: 'return=minimal',
-                body: { category_ids: nextIds, updated_at: now },
-              });
-            })
-          );
-
-          await supabaseRest(cfg, `/categories?id=eq.${encodeURIComponent(categoryId)}`, {
-            method: 'DELETE',
-            prefer: 'return=minimal',
-          });
-          return jsonResponse({ success: true });
-        }
-
-        const mem = getMemoryStore();
-        mem.categories = mem.categories.filter((c) => c.id !== categoryId);
-        mem.products.forEach((p) => {
-          if (p.categoryIds.includes(categoryId)) {
-            p.categoryIds = p.categoryIds.filter((cid) => cid !== categoryId);
-            if (
-              reassignToId &&
-              reassignToId !== 'none' &&
-              !p.categoryIds.includes(reassignToId)
-            ) {
-              p.categoryIds.push(reassignToId);
+        await Promise.all(
+          affected.map((p) => {
+            let nextIds = p.categoryIds.filter((cid) => cid !== categoryId);
+            if (reassignToId && reassignToId !== 'none' && !nextIds.includes(reassignToId)) {
+              nextIds = [...nextIds, reassignToId];
             }
-          }
+            return supabaseRest(cfg, `/products?id=eq.${encodeURIComponent(p.id)}`, {
+              method: 'PATCH',
+              prefer: 'return=minimal',
+              body: { category_ids: nextIds, updated_at: now },
+              adminSessionToken: auth.sessionToken,
+              useServiceRole,
+            });
+          })
+        );
+
+        await supabaseRest(cfg, `/categories?id=eq.${encodeURIComponent(categoryId)}`, {
+          method: 'DELETE',
+          prefer: 'return=minimal',
+          adminSessionToken: auth.sessionToken,
+          useServiceRole,
         });
         return jsonResponse({ success: true });
       }
@@ -2027,104 +2351,78 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         const note =
           (body.note || '').trim() || `Status updated to ${body.status} by administrator.`;
 
-        if (cfg.supabaseConfigured) {
-          const rows = await supabaseRest<any[]>(
-            cfg,
-            `/orders?select=*&id=eq.${encodeURIComponent(orderId)}&limit=1`
-          );
-          if (!rows[0]) {
-            return jsonResponse({ success: false, error: 'Order not found.' }, 404);
-          }
-
-          const order = mapSupabaseOrderRow(rows[0]);
-          const wasCancelled = order.status === 'Cancelled';
-          order.status = body.status;
-          order.updatedAt = now;
-          order.history = [
-            { status: body.status, timestamp: now, note },
-            ...(order.history || []),
-          ];
-
-          await supabaseRest(cfg, `/orders?id=eq.${encodeURIComponent(orderId)}`, {
-            method: 'PATCH',
-            prefer: 'return=minimal',
-            body: {
-              status: order.status,
-              history: order.history,
-              updated_at: now,
-            },
-          });
-
-          // Restore inventory once when transitioning into Cancelled
-          if (body.status === 'Cancelled' && !wasCancelled) {
-            for (const item of order.items) {
-              const prodRows = await supabaseRest<any[]>(
-                cfg,
-                `/products?select=id,stock&id=eq.${encodeURIComponent(item.productId)}&limit=1`
-              );
-              if (prodRows[0]) {
-                await supabaseRest(
-                  cfg,
-                  `/products?id=eq.${encodeURIComponent(item.productId)}`,
-                  {
-                    method: 'PATCH',
-                    prefer: 'return=minimal',
-                    body: {
-                      stock: Number(prodRows[0].stock) + item.quantity,
-                      updated_at: now,
-                    },
-                  }
-                );
-              }
-            }
-          }
-
-          return jsonResponse({ success: true, order });
-        }
-
-        const mem = getMemoryStore();
-        const order = mem.orders.find((o) => o.id === orderId);
-        if (!order) {
+        const rows = await supabaseRest<any[]>(
+          cfg,
+          `/orders?select=*&id=eq.${encodeURIComponent(orderId)}&limit=1`,
+          { adminSessionToken: auth.sessionToken, useServiceRole }
+        );
+        if (!rows[0]) {
           return jsonResponse({ success: false, error: 'Order not found.' }, 404);
         }
+
+        const order = mapSupabaseOrderRow(rows[0]);
         const wasCancelled = order.status === 'Cancelled';
         order.status = body.status;
         order.updatedAt = now;
-        order.history.unshift({ status: body.status, timestamp: now, note });
+        order.history = [
+          { status: body.status, timestamp: now, note },
+          ...(order.history || []),
+        ];
+
+        await supabaseRest(cfg, `/orders?id=eq.${encodeURIComponent(orderId)}`, {
+          method: 'PATCH',
+          prefer: 'return=minimal',
+          body: {
+            status: order.status,
+            history: order.history,
+            updated_at: now,
+          },
+          adminSessionToken: auth.sessionToken,
+          useServiceRole,
+        });
 
         if (body.status === 'Cancelled' && !wasCancelled) {
           for (const item of order.items) {
-            const prod = mem.products.find((p) => p.id === item.productId);
-            if (prod) {
-              prod.stock += item.quantity;
-              prod.updatedAt = now;
+            const prodRows = await supabaseRest<any[]>(
+              cfg,
+              `/products?select=id,stock&id=eq.${encodeURIComponent(item.productId)}&limit=1`,
+              { adminSessionToken: auth.sessionToken, useServiceRole }
+            );
+            if (prodRows[0]) {
+              await supabaseRest(
+                cfg,
+                `/products?id=eq.${encodeURIComponent(item.productId)}`,
+                {
+                  method: 'PATCH',
+                  prefer: 'return=minimal',
+                  body: {
+                    stock: Number(prodRows[0].stock) + item.quantity,
+                    updated_at: now,
+                  },
+                  adminSessionToken: auth.sessionToken,
+                  useServiceRole,
+                }
+              );
             }
           }
         }
+
         return jsonResponse({ success: true, order });
       }
 
       if (path === '/api/admin/orders/demo' && method === 'DELETE') {
-        if (cfg.supabaseConfigured) {
-          const rows = await supabaseRest<any[]>(cfg, '/orders?is_demo=eq.true', {
-            method: 'DELETE',
-            prefer: 'return=representation',
-          });
-          return jsonResponse({ success: true, clearedCount: rows.length });
-        }
-
-        const mem = getMemoryStore();
-        const before = mem.orders.length;
-        mem.orders = mem.orders.filter((o) => !o.isDemo);
-        return jsonResponse({ success: true, clearedCount: before - mem.orders.length });
+        const rows = await supabaseRest<any[]>(cfg, '/orders?is_demo=eq.true', {
+          method: 'DELETE',
+          prefer: 'return=representation',
+          adminSessionToken: auth.sessionToken,
+          useServiceRole,
+        });
+        return jsonResponse({ success: true, clearedCount: rows.length });
       }
 
       if (path === '/api/admin/seed-defaults' && method === 'POST') {
-        if (cfg.supabaseConfigured) {
-          await seedDefaultCatalogToSupabase(cfg);
-          return jsonResponse({ success: true, storageMode: 'supabase' });
-        }
-        return jsonResponse({ success: true, storageMode: 'memory' });
+        await seedDefaultCatalogToSupabase(cfg, auth.sessionToken);
+        return jsonResponse({ success: true, storageMode: 'supabase' });
       }
 
       if (path === '/api/admin/upload' && method === 'POST') {
@@ -2161,48 +2459,51 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           'image/avif': 'avif',
         };
         const ext = extMap[file.type] || 'jpg';
+        const objectPath = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
 
-        if (cfg.supabaseConfigured) {
-          const objectPath = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-          let uploadRes: Response;
-          try {
-            uploadRes = await fetch(
-              `${cfg.supabaseUrl}/storage/v1/object/fashion-assets/${objectPath}`,
-              {
-                method: 'POST',
-                headers: {
-                  ...buildSupabaseAuthHeaders(cfg.supabaseServiceKey),
-                  'Content-Type': file.type,
-                  'x-upsert': 'true',
-                  'cache-control': '31536000',
-                },
-                body: bytes,
-              }
-            );
-          } catch (netErr: any) {
-            return jsonResponse(
-              {
-                error: `Unable to reach Supabase Storage (${netErr?.cause?.code || netErr?.message || 'network error'}).`,
-              },
-              502
-            );
-          }
+        const storageApiKey = useServiceRole
+          ? cfg.supabaseServiceKey
+          : cfg.supabaseAnonKey || cfg.supabaseServiceKey;
 
-          if (!uploadRes.ok) {
-            const errTxt = await uploadRes.text();
-            return jsonResponse(
-              { error: `Supabase Storage upload failed: ${errTxt || uploadRes.statusText}` },
-              502
-            );
-          }
-
-          const publicUrl = `${cfg.supabaseUrl}/storage/v1/object/public/fashion-assets/${objectPath}`;
-          return jsonResponse({ url: publicUrl, storage: 'supabase-storage' });
+        const uploadHeaders: Record<string, string> = {
+          ...buildSupabaseHeaders(storageApiKey),
+          'Content-Type': file.type,
+          'x-upsert': 'true',
+          'cache-control': '31536000',
+        };
+        if (!useServiceRole && auth.sessionToken) {
+          uploadHeaders['x-admin-session'] = auth.sessionToken;
         }
 
-        // Preview memory mode fallback: safe data URL derived from magic-byte-verified upload
-        const dataUrl = `data:${file.type};base64,${toBase64(bytes)}`;
-        return jsonResponse({ url: dataUrl, storage: 'memory-preview' });
+        let uploadRes: Response;
+        try {
+          uploadRes = await fetch(
+            `${cfg.supabaseUrl}/storage/v1/object/fashion-assets/${objectPath}`,
+            {
+              method: 'POST',
+              headers: uploadHeaders,
+              body: bytes,
+            }
+          );
+        } catch (netErr: any) {
+          return jsonResponse(
+            {
+              error: `Unable to reach Supabase Storage (${netErr?.cause?.code || netErr?.message || 'network error'}).`,
+            },
+            502
+          );
+        }
+
+        if (!uploadRes.ok) {
+          const errTxt = await uploadRes.text();
+          return jsonResponse(
+            { error: `Supabase Storage upload failed: ${errTxt || uploadRes.statusText}` },
+            502
+          );
+        }
+
+        const publicUrl = `${cfg.supabaseUrl}/storage/v1/object/public/fashion-assets/${objectPath}`;
+        return jsonResponse({ url: publicUrl, storage: 'supabase-storage' });
       }
     }
 

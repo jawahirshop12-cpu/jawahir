@@ -93,6 +93,25 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [copiedOrderNum, setCopiedOrderNum] = useState(false);
 
+  // Prefill from authenticated Supabase customer profile (never overwrites user-typed values)
+  useEffect(() => {
+    let active = true;
+    StoreService.getCustomerProfileForCheckout()
+      .then((profile) => {
+        if (!active || !profile) return;
+        if (profile.fullName) setCustomerName((prev) => prev || profile.fullName);
+        if (profile.phone) setCustomerPhone((prev) => prev || profile.phone);
+        if (profile.email) setCustomerEmail((prev) => prev || profile.email);
+        if (profile.defaultAddress) setDeliveryAddress((prev) => prev || profile.defaultAddress);
+        if (profile.city) setCity((prev) => prev || profile.city);
+        if (profile.postalCode) setPostalCode((prev) => prev || profile.postalCode);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const validateWithStore = useCallback(async (currentItems: CartItem[], zone: string) => {
     setIsValidating(true);
     try {

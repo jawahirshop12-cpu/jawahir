@@ -19,6 +19,12 @@ import type {
   Order,
 } from './types';
 import { StoreService, INITIAL_EMPTY_SETTINGS, HERO_IMAGE, sanitizeHref } from './services/storeService';
+import {
+  ensureSupabaseClientAsync,
+  fetchMyCustomerOrders,
+  getCurrentCustomerProfile,
+  signOutSupabaseAccount,
+} from './lib/supabase';
 import { ResilientImage } from './components/ResilientImage';
 import { ProductCard } from './components/ProductCard';
 import { ProductDetailModal } from './components/ProductDetailModal';
@@ -93,13 +99,22 @@ export default function App() {
   });
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
 
-  // Order Lookup Modal
+  // Order Lookup & Customer Orders Modal
   const [orderLookupOpen, setOrderLookupOpen] = useState(false);
+  const [orderModalTab, setOrderModalTab] = useState<'lookup' | 'account'>('lookup');
   const [lookupNumberInput, setLookupNumberInput] = useState('');
   const [lookupResult, setLookupResult] = useState<Order | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
-
   const [lookupLoading, setLookupLoading] = useState(false);
+
+  // Optional Customer Auth inside Track Order modal (creates regular customer accounts only, never admin)
+  const [customerEmailInput, setCustomerEmailInput] = useState('');
+  const [customerPasswordInput, setCustomerPasswordInput] = useState('');
+  const [customerAuthMode, setCustomerAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [customerSignedInEmail, setCustomerSignedInEmail] = useState<string | null>(null);
+  const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
+  const [customerAuthMessage, setCustomerAuthMessage] = useState<string | null>(null);
+  const [customerAuthBusy, setCustomerAuthBusy] = useState(false);
 
   useEffect(() => {
     try {
@@ -344,6 +359,79 @@ export default function App() {
     }
   };
 
+  const refreshCustomerOrdersAndProfile = useCallback(async () => {
+    try {
+      const profile = await getCurrentCustomerProfile();
+      if (!profile) {
+        setCustomerSignedInEmail(null);
+        setCustomerOrders([]);
+        return;
+      }
+      setCustomerSignedInEmail(profile.email);
+      const ordersList = await fetchMyCustomerOrders();
+      setCustomerOrders(ordersList);
+    } catch {
+      // ignore if unauthenticated or unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    if (orderLookupOpen && orderModalTab === 'account') {
+      refreshCustomerOrdersAndProfile();
+    }
+  }, [orderLookupOpen, orderModalTab, refreshCustomerOrdersAndProfile]);
+
+  const handleCustomerAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCustomerAuthMessage(null);
+    setCustomerAuthBusy(true);
+    try {
+      const client = await ensureSupabaseClientAsync();
+      if (!client) {
+        setCustomerAuthMessage('Supabase authentication is not configured yet.');
+        return;
+      }
+      const cleanEmail = customerEmailInput.trim();
+      if (customerAuthMode === 'signup') {
+        const { data, error } = await client.auth.signUp({
+          email: cleanEmail,
+          password: customerPasswordInput,
+        });
+        if (error) {
+          setCustomerAuthMessage(error.message);
+          return;
+        }
+        setCustomerPasswordInput('');
+        if (!data.session) {
+          setCustomerAuthMessage(
+            'Account created. Check your email inbox if confirmation is enabled, then sign in.'
+          );
+          return;
+        }
+      } else {
+        const { error } = await client.auth.signInWithPassword({
+          email: cleanEmail,
+          password: customerPasswordInput,
+        });
+        if (error) {
+          setCustomerAuthMessage(error.message);
+          return;
+        }
+        setCustomerPasswordInput('');
+      }
+      await refreshCustomerOrdersAndProfile();
+    } finally {
+      setCustomerAuthBusy(false);
+    }
+  };
+
+  const handleCustomerSignOut = async () => {
+    await signOutSupabaseAccount();
+    setCustomerSignedInEmail(null);
+    setCustomerOrders([]);
+    setCustomerAuthMessage(null);
+  };
+
   // Filtered & Sorted products
   const displayedProducts = useMemo(() => {
     const list = products.filter((p) => {
@@ -426,8 +514,23 @@ export default function App() {
   // VIEW: STOREFRONT
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9F6] text-stone-900">
-
-
+      {storeLoadError && (
+        <div
+          role="alert"
+          className="bg-amber-950 text-amber-100 px-6 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-800"
+        >
+          <span>
+            <strong>Catalog Sync Notice:</strong> {storeLoadError}
+          </span>
+          <button
+            type="button"
+            onClick={refreshStore}
+            className="px-3 py-1 bg-amber-800 hover:bg-amber-700 text-white font-semibold w-fit"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
 
       {/* Top Bar Header */}
       <header className="sticky top-0 z-30 bg-[#FAF9F6]/95 backdrop-blur-sm border-b border-stone-200">
@@ -1130,7 +1233,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: TRACK ORDER */}
+      {/* MODAL: TRACK ORDER & CUSTOMER ACCOUNT */}
       {orderLookupOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
@@ -1138,10 +1241,10 @@ export default function App() {
           aria-modal="true"
           aria-label="Look up order"
         >
-          <div className="bg-white border border-stone-200 max-w-md w-full p-6 space-y-4">
+          <div className="bg-white border border-stone-200 max-w-md w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-stone-200 pb-3">
               <h2 className="text-base font-serif-display font-semibold text-stone-900">
-                Look Up Order Status
+                Order Tracking &amp; Account
               </h2>
               <button
                 type="button"
@@ -1149,6 +1252,7 @@ export default function App() {
                   setOrderLookupOpen(false);
                   setLookupResult(null);
                   setLookupError(null);
+                  setCustomerAuthMessage(null);
                 }}
                 className="text-stone-400 hover:text-stone-900"
               >
@@ -1156,56 +1260,182 @@ export default function App() {
               </button>
             </div>
 
-            <form onSubmit={handleLookupOrder} className="flex gap-2">
-              <input
-                type="text"
-                required
-                value={lookupNumberInput}
-                onChange={(e) => setLookupNumberInput(e.target.value)}
-                placeholder="Order # (e.g. FFP-2026-1001)"
-                className="flex-1 px-3 py-2 text-xs border border-stone-300 font-mono-tabular"
-              />
+            <div className="grid grid-cols-2 border border-stone-200 bg-stone-50 p-1 text-xs font-medium">
               <button
-                type="submit"
-                disabled={lookupLoading}
-                className="px-4 py-2 text-xs font-semibold bg-stone-900 text-white disabled:opacity-50"
+                type="button"
+                onClick={() => setOrderModalTab('lookup')}
+                className={`py-1.5 transition-colors ${
+                  orderModalTab === 'lookup'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
               >
-                {lookupLoading ? '...' : 'Check'}
+                Guest Order Lookup
               </button>
-            </form>
+              <button
+                type="button"
+                onClick={() => setOrderModalTab('account')}
+                className={`py-1.5 transition-colors ${
+                  orderModalTab === 'account'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                My Account &amp; Orders
+              </button>
+            </div>
 
-            {lookupError && (
-              <p className="text-xs text-red-700 bg-red-50 p-3 border border-red-200">{lookupError}</p>
-            )}
+            {orderModalTab === 'lookup' ? (
+              <>
+                <form onSubmit={handleLookupOrder} className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={lookupNumberInput}
+                    onChange={(e) => setLookupNumberInput(e.target.value)}
+                    placeholder="Order # (e.g. FFP-2026-1001)"
+                    className="flex-1 px-3 py-2 text-xs border border-stone-300 font-mono-tabular"
+                  />
+                  <button
+                    type="submit"
+                    disabled={lookupLoading}
+                    className="px-4 py-2 text-xs font-semibold bg-stone-900 text-white disabled:opacity-50"
+                  >
+                    {lookupLoading ? '...' : 'Check'}
+                  </button>
+                </form>
 
-            {lookupResult && (
-              <div className="p-4 bg-stone-50 border border-stone-200 space-y-2 text-xs">
-                <div className="flex justify-between font-mono-tabular">
-                  <span className="font-bold text-stone-900">{lookupResult.orderNumber}</span>
-                  <span className="font-semibold text-emerald-800">{lookupResult.status}</span>
+                {lookupError && (
+                  <p className="text-xs text-red-700 bg-red-50 p-3 border border-red-200">{lookupError}</p>
+                )}
+
+                {lookupResult && (
+                  <div className="p-4 bg-stone-50 border border-stone-200 space-y-2 text-xs">
+                    <div className="flex justify-between font-mono-tabular">
+                      <span className="font-bold text-stone-900">{lookupResult.orderNumber}</span>
+                      <span className="font-semibold text-emerald-800">{lookupResult.status}</span>
+                    </div>
+                    <p className="text-stone-600">
+                      Recipient: {lookupResult.customerName} ({lookupResult.city})
+                      {lookupResult.deliveryZone ? ` · ${lookupResult.deliveryZone}` : ''}
+                    </p>
+                    <div className="border-t border-stone-200 pt-2 space-y-1">
+                      {lookupResult.items.map((it, i) => (
+                        <div key={i} className="flex justify-between">
+                          <span>{it.productName} ({it.size}) × {it.quantity}</span>
+                          <span className="font-mono-tabular">{settings.currencySymbol}{it.lineTotal.toFixed(2)}</span>
+                        </div>
+                      ))}
+                      {lookupResult.shippingFee > 0 && (
+                        <div className="flex justify-between text-stone-500 font-mono-tabular">
+                          <span>Delivery ({lookupResult.deliveryZone || 'Standard'})</span>
+                          <span>{settings.currencySymbol}{lookupResult.shippingFee.toFixed(2)}</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex justify-between font-bold text-stone-900 pt-2 border-t border-stone-200 font-mono-tabular">
+                      <span>Total</span>
+                      <span>{settings.currencySymbol}{lookupResult.total.toFixed(2)}</span>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : customerSignedInEmail ? (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center justify-between bg-stone-50 border border-stone-200 p-3">
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">Signed in as</span>
+                    <strong className="text-stone-900">{customerSignedInEmail}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCustomerSignOut}
+                    className="px-2.5 py-1 border border-stone-300 text-stone-700 hover:bg-stone-100"
+                  >
+                    Sign Out
+                  </button>
                 </div>
+
+                {customerOrders.length === 0 ? (
+                  <p className="text-stone-500 py-4 text-center">
+                    No orders linked to your account yet. Orders placed while signed in appear here automatically.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto">
+                    {customerOrders.map((ord) => (
+                      <div key={ord.id} className="p-3 bg-stone-50 border border-stone-200 space-y-1">
+                        <div className="flex justify-between font-mono-tabular">
+                          <span className="font-bold text-stone-900">{ord.orderNumber}</span>
+                          <span className="font-semibold text-emerald-800">{ord.status}</span>
+                        </div>
+                        <div className="flex justify-between text-stone-500">
+                          <span>{new Date(ord.createdAt).toLocaleDateString()}</span>
+                          <span className="font-mono-tabular font-semibold text-stone-800">
+                            {settings.currencySymbol}{ord.total.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs">
                 <p className="text-stone-600">
-                  Recipient: {lookupResult.customerName} ({lookupResult.city})
-                  {lookupResult.deliveryZone ? ` · ${lookupResult.deliveryZone}` : ''}
+                  {customerAuthMode === 'signin'
+                    ? 'Sign in with your customer account to view your personal order history and prefill delivery addresses.'
+                    : 'Create a customer account to save delivery details and track all your orders.'}
                 </p>
-                <div className="border-t border-stone-200 pt-2 space-y-1">
-                  {lookupResult.items.map((it, i) => (
-                    <div key={i} className="flex justify-between">
-                      <span>{it.productName} ({it.size}) × {it.quantity}</span>
-                      <span className="font-mono-tabular">{settings.currencySymbol}{it.lineTotal.toFixed(2)}</span>
-                    </div>
-                  ))}
-                  {lookupResult.shippingFee > 0 && (
-                    <div className="flex justify-between text-stone-500 font-mono-tabular">
-                      <span>Delivery ({lookupResult.deliveryZone || 'Standard'})</span>
-                      <span>{settings.currencySymbol}{lookupResult.shippingFee.toFixed(2)}</span>
-                    </div>
-                  )}
-                </div>
-                <div className="flex justify-between font-bold text-stone-900 pt-2 border-t border-stone-200 font-mono-tabular">
-                  <span>Total</span>
-                  <span>{settings.currencySymbol}{lookupResult.total.toFixed(2)}</span>
-                </div>
+
+                {customerAuthMessage && (
+                  <p className="p-3 bg-amber-50 border border-amber-200 text-amber-900">
+                    {customerAuthMessage}
+                  </p>
+                )}
+
+                <form onSubmit={handleCustomerAuthSubmit} className="space-y-3">
+                  <input
+                    type="email"
+                    required
+                    value={customerEmailInput}
+                    onChange={(e) => setCustomerEmailInput(e.target.value)}
+                    placeholder="Email address"
+                    className="w-full px-3 py-2 text-xs border border-stone-300"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={customerPasswordInput}
+                    onChange={(e) => setCustomerPasswordInput(e.target.value)}
+                    placeholder="Password (min 6 characters)"
+                    className="w-full px-3 py-2 text-xs border border-stone-300"
+                  />
+                  <button
+                    type="submit"
+                    disabled={customerAuthBusy}
+                    className="w-full py-2.5 bg-stone-900 text-white font-semibold disabled:opacity-50"
+                  >
+                    {customerAuthBusy
+                      ? 'Please wait...'
+                      : customerAuthMode === 'signin'
+                      ? 'Sign In'
+                      : 'Create Customer Account'}
+                  </button>
+                </form>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomerAuthMode((m) => (m === 'signin' ? 'signup' : 'signin'));
+                    setCustomerAuthMessage(null);
+                  }}
+                  className="text-stone-600 hover:text-stone-900 underline"
+                >
+                  {customerAuthMode === 'signin'
+                    ? 'New customer? Create an account'
+                    : 'Already have an account? Sign in'}
+                </button>
               </div>
             )}
           </div>
