@@ -131,12 +131,48 @@ export function sanitizeHref(url: string | null | undefined, fallback = '#shop')
   return fallback;
 }
 
+const ADMIN_BEARER_KEY = 'ffp_admin_bearer_token';
+let inMemoryAdminBearer = '';
+
+function getAdminBearerToken(): string {
+  if (inMemoryAdminBearer) return inMemoryAdminBearer;
+  try {
+    const stored = sessionStorage.getItem(ADMIN_BEARER_KEY) || '';
+    if (stored) inMemoryAdminBearer = stored;
+    return stored;
+  } catch {
+    return '';
+  }
+}
+
+function setAdminBearerToken(token?: string | null): void {
+  const clean = (token || '').trim();
+  inMemoryAdminBearer = clean;
+  try {
+    if (clean) {
+      sessionStorage.setItem(ADMIN_BEARER_KEY, clean);
+    } else {
+      sessionStorage.removeItem(ADMIN_BEARER_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearAdminBearerToken(): void {
+  setAdminBearerToken('');
+}
+
 async function adminApiFetch<T = any>(
   url: string,
   init: RequestInit = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const headers = new Headers(init.headers || {});
   headers.set('X-Requested-With', 'XMLHttpRequest');
+  const bearer = getAdminBearerToken();
+  if (bearer && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${bearer}`);
+  }
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -453,6 +489,7 @@ export const StoreService = {
   }> {
     const { ok, data } = await adminApiFetch<{
       success?: boolean;
+      sessionToken?: string;
       user?: AdminUserSession;
       error?: string;
     }>('/api/admin/setup', {
@@ -461,6 +498,9 @@ export const StoreService = {
     });
     if (!ok || !data?.success || !data.user) {
       return { success: false, error: data?.error || 'Unable to complete administrator setup.' };
+    }
+    if (data.sessionToken) {
+      setAdminBearerToken(data.sessionToken);
     }
     return { success: true, user: data.user };
   },
@@ -475,6 +515,7 @@ export const StoreService = {
   }> {
     const { ok, data } = await adminApiFetch<{
       success?: boolean;
+      sessionToken?: string;
       user?: AdminUserSession;
       error?: string;
     }>('/api/admin/login', {
@@ -489,6 +530,9 @@ export const StoreService = {
           'Invalid administrator credentials. Please check your ID and Password.',
       };
     }
+    if (data.sessionToken) {
+      setAdminBearerToken(data.sessionToken);
+    }
     return { success: true, user: data.user };
   },
 
@@ -498,12 +542,15 @@ export const StoreService = {
     error?: string;
   }> {
     try {
-      const { ok, data } = await adminApiFetch<{
+      const { ok, status, data } = await adminApiFetch<{
         valid?: boolean;
         user?: AdminUserSession;
         error?: string;
       }>('/api/admin/session', { method: 'GET' });
       if (!ok || !data?.valid || !data.user) {
+        if (status === 401) {
+          clearAdminBearerToken();
+        }
         return { valid: false, error: data?.error };
       }
       return { valid: true, user: data.user };
@@ -513,8 +560,9 @@ export const StoreService = {
   },
 
   async adminLogoutAsync(): Promise<void> {
-    purgeLegacyBrowserStoreKeys();
     await adminApiFetch('/api/admin/logout', { method: 'POST', body: '{}' }).catch(() => {});
+    clearAdminBearerToken();
+    purgeLegacyBrowserStoreKeys();
   },
 
   async adminChangePasswordAsync(
@@ -524,6 +572,7 @@ export const StoreService = {
   ): Promise<{ success: boolean; user?: AdminUserSession; error?: string }> {
     const { ok, data } = await adminApiFetch<{
       success?: boolean;
+      sessionToken?: string;
       user?: AdminUserSession;
       error?: string;
     }>('/api/admin/change-password', {
@@ -536,6 +585,9 @@ export const StoreService = {
     });
     if (!ok || !data?.success) {
       return { success: false, error: data?.error || 'Failed to update credentials.' };
+    }
+    if (data.sessionToken) {
+      setAdminBearerToken(data.sessionToken);
     }
     return { success: true, user: data.user };
   },

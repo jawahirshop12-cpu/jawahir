@@ -122,6 +122,7 @@ function isValidPublicHostname(hostname: string): boolean {
 }
 
 const invalidServiceKeyCache = new Set<string>();
+const verifiedServiceKeyCache = new Set<string>();
 
 function extractProjectRefFromUrl(supabaseUrl: string): string {
   try {
@@ -524,15 +525,31 @@ function clearAdminSessionCookie(request: Request): string {
 }
 
 function extractAdminSessionToken(request: Request): string {
+  const authHeader = request.headers.get('Authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
   const cookies = parseCookies(request);
   if (cookies[ADMIN_SESSION_COOKIE_NAME]) {
     return cookies[ADMIN_SESSION_COOKIE_NAME].trim();
   }
+  return '';
+}
+
+function extractAdminSessionTokens(request: Request): string[] {
+  const out: string[] = [];
   const authHeader = request.headers.get('Authorization') || '';
   if (authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) out.push(bearer);
   }
-  return '';
+  const cookies = parseCookies(request);
+  const cookieTok = cookies[ADMIN_SESSION_COOKIE_NAME]?.trim();
+  if (cookieTok && !out.includes(cookieTok)) {
+    out.push(cookieTok);
+  }
+  return out;
 }
 
 function verifyAdminMutationOrigin(request: Request): boolean {
@@ -574,6 +591,7 @@ async function supabaseRest<T = any>(
     userJwt?: string;
     adminSessionToken?: string;
     useServiceRole?: boolean;
+    allowAnonFallback?: boolean;
   } = {}
 ): Promise<T> {
   if (!cfg.supabaseUrl) {
@@ -657,16 +675,64 @@ async function supabaseRest<T = any>(
       invalidServiceKeyCache.add(`${cfg.supabaseUrl}::${cfg.supabaseServiceKey}`);
       cfg.supabaseServiceKey = '';
       cfg.serviceKeyMismatch = true;
-      return supabaseRest<T>(cfg, path, {
-        ...init,
-        useServiceRole: false,
-      });
+      if (init.allowAnonFallback !== false) {
+        return supabaseRest<T>(cfg, path, {
+          ...init,
+          useServiceRole: false,
+        });
+      }
+      throw new SupabaseHttpError(String(msg), 401, 'SERVICE_KEY_MISMATCH');
     }
 
     throw new SupabaseHttpError(String(msg), res.status, code);
   }
 
   return data as T;
+}
+
+async function ensureServiceRoleStatus(cfg: ResolvedConfig): Promise<boolean> {
+  if (!cfg.supabaseUrl || !cfg.supabaseServiceKey) {
+    return false;
+  }
+  const cacheKey = `${cfg.supabaseUrl}::${cfg.supabaseServiceKey}`;
+  if (verifiedServiceKeyCache.has(cacheKey)) {
+    return true;
+  }
+  if (invalidServiceKeyCache.has(cacheKey)) {
+    cfg.supabaseServiceKey = '';
+    cfg.serviceKeyMismatch = true;
+    return false;
+  }
+
+  try {
+    await supabaseRest(cfg, '/admin_users?select=id&limit=1', {
+      useServiceRole: true,
+      allowAnonFallback: false,
+    });
+    verifiedServiceKeyCache.add(cacheKey);
+    return true;
+  } catch (err: any) {
+    const msg = String(err?.message || '').toLowerCase();
+    if (
+      err?.code === 'SERVICE_KEY_MISMATCH' ||
+      err?.status === 401 ||
+      err?.status === 403
+    ) {
+      invalidServiceKeyCache.add(cacheKey);
+      cfg.supabaseServiceKey = '';
+      cfg.serviceKeyMismatch = true;
+      return false;
+    }
+    if (
+      err?.code === '42P01' ||
+      err?.code === 'PGRST205' ||
+      msg.includes('does not exist')
+    ) {
+      verifiedServiceKeyCache.add(cacheKey);
+      return true;
+    }
+    throw err;
+  }
 }
 
 const numericSchemaCache = new Map<string, boolean>();
@@ -782,6 +848,7 @@ async function createServiceAdminSession(
         expires_at: expiresAt,
       },
       useServiceRole: true,
+      allowAnonFallback: false,
     });
     return token;
   } catch (err: any) {
@@ -805,11 +872,35 @@ async function createServiceAdminSession(
   }
 }
 
+async function checkHasAdminInDatabase(cfg: ResolvedConfig): Promise<boolean> {
+  const hasValidService = await ensureServiceRoleStatus(cfg);
+  if (hasValidService) {
+    const rows = await supabaseRest<AdminUserRow[]>(
+      cfg,
+      '/admin_users?select=id&role=in.(admin,super_admin)&limit=1',
+      { useServiceRole: true, allowAnonFallback: false }
+    );
+    return rows.length > 0;
+  }
+
+  const authStatus = await supabaseRest<{ hasAdmin?: boolean }>(
+    cfg,
+    '/rpc/get_admin_auth_status',
+    { method: 'POST', body: {}, useServiceRole: false }
+  );
+  return Boolean(authStatus?.hasAdmin);
+}
+
 async function maybeSeedBootstrapAdmin(cfg: ResolvedConfig): Promise<boolean> {
+  const hasValidService = await ensureServiceRoleStatus(cfg);
+  if (!hasValidService) {
+    return checkHasAdminInDatabase(cfg);
+  }
+
   const rows = await supabaseRest<AdminUserRow[]>(
     cfg,
     '/admin_users?select=id&role=in.(admin,super_admin)&limit=1',
-    { useServiceRole: true }
+    { useServiceRole: true, allowAnonFallback: false }
   );
   if (rows.length > 0) return true;
 
@@ -825,6 +916,7 @@ async function maybeSeedBootstrapAdmin(cfg: ResolvedConfig): Promise<boolean> {
         must_change_password: false,
       },
       useServiceRole: true,
+      allowAnonFallback: false,
     });
     return true;
   }
@@ -862,28 +954,13 @@ async function verifyBearerUser(
   };
 }
 
-async function requireAdmin(
-  request: Request,
-  cfg: ResolvedConfig
+async function verifySingleAdminToken(
+  token: string,
+  cfg: ResolvedConfig,
+  hasValidService: boolean
 ): Promise<VerifiedAdminContext | Response> {
-  if (!cfg.supabaseServerReady) {
-    return jsonResponse(
-      {
-        error:
-          cfg.supabaseUrlError ||
-          'Supabase environment variables are not configured on the server.',
-      },
-      503
-    );
-  }
-
-  const token = extractAdminSessionToken(request);
-  if (!token) {
-    return jsonResponse({ error: 'Administrator sign-in required.' }, 401);
-  }
-
-  // Mode A: Service-role configured on server/Worker
-  if (cfg.supabaseServiceKey) {
+  // Mode A: Service-role configured and verified on server/Worker
+  if (hasValidService) {
     // 1. HMAC signed token path (works even before migration 005 admin_sessions table exists)
     if (token.startsWith('v2.') && cfg.sessionSecret) {
       const payload = await verifyHmacSessionToken(token, cfg.sessionSecret);
@@ -895,7 +972,7 @@ async function requireAdmin(
         `/admin_users?select=id,username,email,password_hash,role,must_change_password&id=eq.${encodeURIComponent(
           payload.sub
         )}&role=in.(admin,super_admin)&limit=1`,
-        { useServiceRole: true }
+        { useServiceRole: true, allowAnonFallback: false }
       );
       const adminRow = rows[0];
       if (!adminRow) {
@@ -925,7 +1002,7 @@ async function requireAdmin(
         `/admin_sessions?select=admin_user_id,expires_at&token_hash=eq.${encodeURIComponent(
           tokenHash
         )}&limit=1`,
-        { useServiceRole: true }
+        { useServiceRole: true, allowAnonFallback: false }
       );
       const sess = sessions[0];
       if (!sess || new Date(sess.expires_at).getTime() <= Date.now()) {
@@ -937,7 +1014,7 @@ async function requireAdmin(
         `/admin_users?select=id,username,role,must_change_password&id=eq.${encodeURIComponent(
           String(sess.admin_user_id)
         )}&role=in.(admin,super_admin)&limit=1`,
-        { useServiceRole: true }
+        { useServiceRole: true, allowAnonFallback: false }
       );
       const adminRow = rows[0];
       if (!adminRow) {
@@ -995,6 +1072,41 @@ async function requireAdmin(
     }
     throw err;
   }
+}
+
+async function requireAdmin(
+  request: Request,
+  cfg: ResolvedConfig
+): Promise<VerifiedAdminContext | Response> {
+  if (!cfg.supabaseServerReady) {
+    return jsonResponse(
+      {
+        error:
+          cfg.supabaseUrlError ||
+          'Supabase environment variables are not configured on the server.',
+      },
+      503
+    );
+  }
+
+  const tokens = extractAdminSessionTokens(request);
+  if (tokens.length === 0) {
+    return jsonResponse({ error: 'Administrator sign-in required.' }, 401);
+  }
+
+  const hasValidService = await ensureServiceRoleStatus(cfg);
+  let lastFailure: Response | null = null;
+  for (const token of tokens) {
+    const verified = await verifySingleAdminToken(token, cfg, hasValidService);
+    if (!(verified instanceof Response)) {
+      return verified;
+    }
+    if (verified.status >= 500) {
+      return verified;
+    }
+    lastFailure = verified;
+  }
+  return lastFailure || jsonResponse({ error: 'Administrator sign-in required.' }, 401);
 }
 
 async function seedDefaultCatalogToSupabase(
@@ -1193,6 +1305,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       }
 
       try {
+        await ensureServiceRoleStatus(cfg);
         await supabaseRest(cfg, '/website_settings?select=shop_name&limit=1', {
           useServiceRole: Boolean(cfg.supabaseServiceKey),
         });
@@ -1557,17 +1670,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         await supabaseRest(cfg, '/website_settings?select=shop_name&limit=1', {
           useServiceRole: Boolean(cfg.supabaseServiceKey),
         });
-
-        if (cfg.supabaseServiceKey) {
-          hasAdmin = await maybeSeedBootstrapAdmin(cfg);
-        } else {
-          const authStatus = await supabaseRest<{ hasAdmin?: boolean }>(
-            cfg,
-            '/rpc/get_admin_auth_status',
-            { method: 'POST', body: {}, useServiceRole: false }
-          );
-          hasAdmin = Boolean(authStatus?.hasAdmin);
-        }
+        hasAdmin = await maybeSeedBootstrapAdmin(cfg);
       } catch (err: any) {
         const missingTable =
           err?.code === '42P01' ||
@@ -1588,9 +1691,8 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         }
       }
 
-      const hasBootstrapEnv = Boolean(cfg.bootstrapUsername && cfg.bootstrapPassword);
       return jsonResponse({
-        needsSetup: !connectionError && hasTables && !hasAdmin && !hasBootstrapEnv,
+        needsSetup: !connectionError && hasTables && !hasAdmin,
         authMode: 'username-password',
         storageMode: 'supabase',
         supabaseConfigured: true,
@@ -1605,15 +1707,6 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       }
       if (!cfg.supabaseServerReady) {
         return jsonResponse({ success: false, error: 'Supabase is not configured.' }, 503);
-      }
-      if (cfg.bootstrapUsername && cfg.bootstrapPassword) {
-        return jsonResponse(
-          {
-            success: false,
-            error: 'Initial setup is disabled when environment bootstrap credentials are configured.',
-          },
-          409
-        );
       }
 
       const body = await parseJsonBody<{ username?: string; password?: string }>(request);
@@ -1633,19 +1726,16 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         );
       }
 
-      if (cfg.supabaseServiceKey) {
-        const existingAdmins = await supabaseRest<AdminUserRow[]>(
-          cfg,
-          '/admin_users?select=id&role=in.(admin,super_admin)&limit=1',
-          { useServiceRole: true }
+      const hasValidService = await ensureServiceRoleStatus(cfg);
+      const alreadyHasAdmin = await maybeSeedBootstrapAdmin(cfg);
+      if (alreadyHasAdmin) {
+        return jsonResponse(
+          { success: false, error: 'An administrator account already exists. Please sign in.' },
+          409
         );
-        if (existingAdmins.length > 0) {
-          return jsonResponse(
-            { success: false, error: 'An administrator account already exists. Please sign in.' },
-            409
-          );
-        }
+      }
 
+      if (hasValidService) {
         const passwordHash = await hashPasswordPbkdf2(cleanPassword);
         const inserted = await supabaseRest<AdminUserRow[]>(cfg, '/admin_users', {
           method: 'POST',
@@ -1658,12 +1748,14 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
             last_login_at: new Date().toISOString(),
           },
           useServiceRole: true,
+          allowAnonFallback: false,
         });
         const created = inserted[0];
         const sessionToken = await createServiceAdminSession(cfg, created);
         return jsonResponse(
           {
             success: true,
+            sessionToken,
             user: {
               id: String(created.id),
               username: String(created.username),
@@ -1676,16 +1768,31 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         );
       }
 
-      const rpcRes = await supabaseRest<{
+      let rpcRes: {
         success?: boolean;
         error?: string;
         sessionToken?: string;
         user?: { id?: string; username: string; role: 'admin' | 'super_admin'; mustChangePassword: boolean };
-      }>(cfg, '/rpc/setup_initial_admin', {
-        method: 'POST',
-        body: { p_username: cleanUsername, p_password: cleanPassword },
-        useServiceRole: false,
-      });
+      };
+      try {
+        rpcRes = await supabaseRest(cfg, '/rpc/setup_initial_admin', {
+          method: 'POST',
+          body: { p_username: cleanUsername, p_password: cleanPassword },
+          useServiceRole: false,
+        });
+      } catch (err: any) {
+        if (err?.code === 'PGRST202' || String(err?.message || '').includes('setup_initial_admin')) {
+          return jsonResponse(
+            {
+              success: false,
+              error:
+                'Run supabase/migrations/005_restore_username_auth.sql in Supabase SQL Editor (or add SUPABASE_SERVICE_ROLE_KEY in Worker secrets) before creating the administrator account.',
+            },
+            503
+          );
+        }
+        throw err;
+      }
 
       if (!rpcRes?.success || !rpcRes.sessionToken || !rpcRes.user) {
         const statusCode = String(rpcRes?.error || '').toLowerCase().includes('already exists')
@@ -1698,7 +1805,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       }
 
       return jsonResponse(
-        { success: true, user: rpcRes.user },
+        { success: true, sessionToken: rpcRes.sessionToken, user: rpcRes.user },
         200,
         { 'Set-Cookie': buildAdminSessionCookie(rpcRes.sessionToken, request) }
       );
@@ -1729,12 +1836,14 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
         );
       }
 
-      if (cfg.supabaseServiceKey) {
+      const hasValidService = await ensureServiceRoleStatus(cfg);
+
+      if (hasValidService) {
         await maybeSeedBootstrapAdmin(cfg);
         const rows = await supabaseRest<AdminUserRow[]>(
           cfg,
           '/admin_users?select=id,auth_user_id,username,email,password_hash,role,must_change_password&role=in.(admin,super_admin)',
-          { useServiceRole: true }
+          { useServiceRole: true, allowAnonFallback: false }
         );
         const match = rows.find(
           (r) => String(r.username || '').trim().toLowerCase() === cleanUsername.toLowerCase()
@@ -1767,12 +1876,14 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           prefer: 'return=minimal',
           body: { last_login_at: now, updated_at: now },
           useServiceRole: true,
+          allowAnonFallback: false,
         }).catch(() => {});
 
         const sessionToken = await createServiceAdminSession(cfg, match);
         return jsonResponse(
           {
             success: true,
+            sessionToken,
             user: {
               id: String(match.id),
               username: String(match.username),
@@ -1798,6 +1909,31 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
           body: { p_username: cleanUsername, p_password: cleanPassword },
           useServiceRole: false,
         });
+
+        // If DB is still empty and user signed in with configured ADMIN_BOOTSTRAP_* env vars, seed once atomically
+        if (
+          (!rpcRes?.success || !rpcRes.user) &&
+          cfg.bootstrapUsername &&
+          cfg.bootstrapPassword &&
+          cleanUsername.toLowerCase() === cfg.bootstrapUsername.trim().toLowerCase() &&
+          constantTimeEqual(cleanPassword, cfg.bootstrapPassword)
+        ) {
+          const authStatus = await supabaseRest<{ hasAdmin?: boolean }>(
+            cfg,
+            '/rpc/get_admin_auth_status',
+            { method: 'POST', body: {}, useServiceRole: false }
+          ).catch(() => ({ hasAdmin: true }));
+          if (!authStatus?.hasAdmin && cleanUsername.length >= 3 && cleanPassword.length >= 8) {
+            const seeded = await supabaseRest<typeof rpcRes>(cfg, '/rpc/setup_initial_admin', {
+              method: 'POST',
+              body: { p_username: cleanUsername, p_password: cleanPassword },
+              useServiceRole: false,
+            });
+            if (seeded?.success && seeded.sessionToken && seeded.user) {
+              rpcRes = seeded;
+            }
+          }
+        }
       } catch (err: any) {
         if (err?.code === 'PGRST202' || String(err?.message || '').includes('login_admin_with_username')) {
           return jsonResponse(
@@ -1825,7 +1961,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       }
 
       return jsonResponse(
-        { success: true, user: rpcRes.user },
+        { success: true, sessionToken: rpcRes.sessionToken, user: rpcRes.user },
         200,
         { 'Set-Cookie': buildAdminSessionCookie(rpcRes.sessionToken, request) }
       );
@@ -1835,25 +1971,28 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
       if (!verifyAdminMutationOrigin(request)) {
         return jsonResponse({ success: false, error: 'Cross-origin request rejected.' }, 403);
       }
-      const token = extractAdminSessionToken(request);
-      if (token && cfg.supabaseServerReady) {
-        try {
-          if (cfg.supabaseServiceKey && !token.startsWith('v2.')) {
-            const tokenHash = await sha256Hex(token);
-            await supabaseRest(
-              cfg,
-              `/admin_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
-              { method: 'DELETE', prefer: 'return=minimal', useServiceRole: true }
-            );
-          } else if (!cfg.supabaseServiceKey) {
-            await supabaseRest(cfg, '/rpc/logout_admin_session_token', {
-              method: 'POST',
-              body: { p_token: token },
-              useServiceRole: false,
-            });
+      const tokens = extractAdminSessionTokens(request);
+      if (tokens.length > 0 && cfg.supabaseServerReady) {
+        const hasValidService = await ensureServiceRoleStatus(cfg).catch(() => false);
+        for (const token of tokens) {
+          try {
+            if (hasValidService && !token.startsWith('v2.')) {
+              const tokenHash = await sha256Hex(token);
+              await supabaseRest(
+                cfg,
+                `/admin_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+                { method: 'DELETE', prefer: 'return=minimal', useServiceRole: true, allowAnonFallback: false }
+              );
+            } else if (!hasValidService) {
+              await supabaseRest(cfg, '/rpc/logout_admin_session_token', {
+                method: 'POST',
+                body: { p_token: token },
+                useServiceRole: false,
+              });
+            }
+          } catch {
+            // ignore cleanup failures on logout
           }
-        } catch {
-          // ignore cleanup failures on logout
         }
       }
 
@@ -1930,7 +2069,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
             `/admin_users?select=id,auth_user_id,username,email,password_hash,role,must_change_password&id=eq.${encodeURIComponent(
               auth.id
             )}&limit=1`,
-            { useServiceRole: true }
+            { useServiceRole: true, allowAnonFallback: false }
           );
           const adminRow = rows[0];
           if (!adminRow) {
@@ -1959,6 +2098,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
                 updated_at: now,
               },
               useServiceRole: true,
+              allowAnonFallback: false,
             });
           } catch (updErr: any) {
             if (updErr?.code === '23505') {
@@ -1970,7 +2110,7 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
             throw updErr;
           }
 
-          // Issue fresh session cookie if using HMAC fallback so credential hash update stays valid
+          // Issue fresh session cookie & token if using HMAC fallback so credential hash update stays valid
           const updatedRow: AdminUserRow = {
             ...adminRow,
             username: nextUsername,
@@ -1978,14 +2118,16 @@ export async function handleApiRequest(request: Request, env: EnvRecord): Promis
             must_change_password: false,
           };
           let extraHeaders: Record<string, string> | undefined;
+          let refreshedToken: string | undefined;
           if (auth.sessionToken.startsWith('v2.') && cfg.sessionSecret) {
-            const refreshedToken = await createServiceAdminSession(cfg, updatedRow);
+            refreshedToken = await createServiceAdminSession(cfg, updatedRow);
             extraHeaders = { 'Set-Cookie': buildAdminSessionCookie(refreshedToken, request) };
           }
 
           return jsonResponse(
             {
               success: true,
+              ...(refreshedToken ? { sessionToken: refreshedToken } : {}),
               user: {
                 id: String(updatedRow.id),
                 username: nextUsername,

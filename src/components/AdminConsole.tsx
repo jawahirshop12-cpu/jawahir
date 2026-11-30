@@ -242,6 +242,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setAdminUser(res.user);
       setLoginPassword('');
       await reloadDashboardData();
+    } catch (err: any) {
+      setLoginError(err?.message || 'Unable to sign in. Please try again.');
     } finally {
       setIsLoggingIn(false);
     }
@@ -270,14 +272,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       const res = await StoreService.adminSetupAsync(cleanUsername, setupPassword);
       if (!res.success || !res.user) {
         setLoginError(res.error || 'Unable to create administrator account.');
+        await refreshAdminStatus();
         return;
       }
 
+      setAdminStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              needsSetup: false,
+              supabaseConfigured: true,
+              hasTables: true,
+              connectionError: undefined,
+            }
+          : {
+              needsSetup: false,
+              authMode: 'username-password',
+              storageMode: 'supabase',
+              supabaseConfigured: true,
+              hasTables: true,
+            }
+      );
       setAdminUser(res.user);
       setSetupPassword('');
       setSetupConfirmPassword('');
       await refreshAdminStatus();
       await reloadDashboardData();
+    } catch (err: any) {
+      setLoginError(err?.message || 'Unable to create administrator account. Please try again.');
     } finally {
       setIsLoggingIn(false);
     }
@@ -291,6 +313,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     setProducts([]);
     setOrders([]);
     setStatistics(null);
+    await refreshAdminStatus();
   };
 
   const handleExitToStorefront = () => {
@@ -716,7 +739,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           {showInitialSetup ? (
             <form onSubmit={handleInitialSetup} className="space-y-4">
               <p className="text-xs text-slate-300 leading-relaxed">
-                No administrator account exists in the database yet. Create your initial admin ID and password (minimum 8 characters) to secure the portal.
+                One-time setup: no administrator exists yet. Once created, registration is permanently locked and only you can sign in with your Username and Password.
               </p>
 
               <div>

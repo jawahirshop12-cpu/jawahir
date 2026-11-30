@@ -13,6 +13,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   // Bridge Express /api/* requests to the same Web-Standard API handler used on Cloudflare Workers
   app.use('/api', async (req, res) => {
