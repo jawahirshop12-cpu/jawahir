@@ -23,14 +23,13 @@ import {
   sanitizeImageUrl,
   sanitizeLinkUrl,
   validateCartAgainstCatalog,
-} from '../../server/defaults';
+} from '../lib/defaults';
 import {
   ensureSupabaseClientAsync,
   fetchPublicStorefrontFromSupabase,
   getActiveSupabaseConfig,
   getCurrentCustomerProfile,
   getSupabaseSession,
-  isSupabaseConfigured,
   requireSupabaseClient,
   upsertCustomerProfile,
 } from '../lib/supabase';
@@ -187,139 +186,6 @@ const VALID_ORDER_STATUSES: OrderStatus[] = [
   'Delivered',
   'Cancelled',
 ];
-
-let backendApiUnavailable = false;
-let backendProbePromise: Promise<{
-  available: boolean;
-  initialStatus?: AdminStatusResponse;
-}> | null = null;
-
-function isServerUnconfiguredPayload(status: number, data: any): boolean {
-  if (data && typeof data === 'object' && data.storageMode === 'unconfigured') {
-    return true;
-  }
-  if (status === 503 && data && typeof data === 'object') {
-    const msg = String(data.error || data.message || '').toLowerCase();
-    if (msg.includes('not configured') || msg.includes('environment variables')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function probeBackendAvailability(): Promise<{
-  available: boolean;
-  initialStatus?: AdminStatusResponse;
-}> {
-  // On static hosting (Cloudflare Pages) there is no Express/Worker backend for
-  // /api/admin/*. As soon as a public Supabase config is available (from build
-  // time VITE_SUPABASE_URL + VITE_SUPABASE_PUBLISHABLE_KEY, or the runtime
-  // public-config probe), always talk to Supabase directly from the browser so
-  // admin status/login/session never depend on any server API route.
-  if (isSupabaseConfigured() || (await getActiveSupabaseConfig())) {
-    backendApiUnavailable = true;
-    return { available: false };
-  }
-  if (backendApiUnavailable) return { available: false };
-  if (backendProbePromise) return backendProbePromise;
-
-  backendProbePromise = (async () => {
-    try {
-      const res = await fetch('/api/admin/status', {
-        method: 'GET',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-        credentials: 'include',
-        cache: 'no-store',
-      });
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (!contentType.includes('application/json') || res.status === 404 || res.status === 405) {
-        backendApiUnavailable = true;
-        return { available: false };
-      }
-
-      const data = (await res.json().catch(() => null)) as AdminStatusResponse | null;
-      if (!res.ok || !data || isServerUnconfiguredPayload(res.status, data)) {
-        const directCfg = await getActiveSupabaseConfig();
-        if (directCfg) {
-          backendApiUnavailable = true;
-          return { available: false };
-        }
-        return { available: Boolean(res.ok && data), initialStatus: data || undefined };
-      }
-
-      return { available: true, initialStatus: data };
-    } catch {
-      backendApiUnavailable = true;
-      return { available: false };
-    }
-  })();
-
-  return backendProbePromise;
-}
-
-async function adminApiFetch<T = any>(
-  url: string,
-  init: RequestInit = {}
-): Promise<{ ok: boolean; status: number; data: T; backendUnavailable?: boolean }> {
-  if (backendApiUnavailable) {
-    return { ok: false, status: 0, data: null as T, backendUnavailable: true };
-  }
-
-  const headers = new Headers(init.headers || {});
-  headers.set('X-Requested-With', 'XMLHttpRequest');
-  const bearer = getAdminBearerToken();
-  if (bearer && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${bearer}`);
-  }
-  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-
-  try {
-    const res = await fetch(url, {
-      ...init,
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-    });
-
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const text = await res.text();
-    let data: any = null;
-    if (text && contentType.includes('application/json')) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = null;
-      }
-    } else if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        // HTML fallback on Cloudflare Pages or non-JSON gateway response
-        backendApiUnavailable = true;
-        return { ok: false, status: res.status, data: null as T, backendUnavailable: true };
-      }
-    }
-
-    if (
-      res.status === 404 ||
-      res.status === 405 ||
-      isServerUnconfiguredPayload(res.status, data)
-    ) {
-      const directCfg = await getActiveSupabaseConfig();
-      if (directCfg) {
-        backendApiUnavailable = true;
-        return { ok: false, status: res.status, data: data as T, backendUnavailable: true };
-      }
-    }
-
-    return { ok: res.ok, status: res.status, data: data as T };
-  } catch {
-    backendApiUnavailable = true;
-    return { ok: false, status: 0, data: null as T, backendUnavailable: true };
-  }
-}
 
 class ClientSupabaseError extends Error {
   status: number;
@@ -580,44 +446,10 @@ export const StoreService = {
     source: 'supabase';
     warning?: string;
   }> {
-    const client = await ensureSupabaseClientAsync();
-    if (client) {
-      try {
-        const direct = await fetchPublicStorefrontFromSupabase();
-        const safeSettings: WebsiteSettings = {
-          ...INITIAL_EMPTY_SETTINGS,
-          ...(direct.settings || {}),
-        };
-        if (!Array.isArray(safeSettings.heroImages) || safeSettings.heroImages.length === 0) {
-          safeSettings.heroImages = safeSettings.heroImage
-            ? [safeSettings.heroImage]
-            : [...DEFAULT_HERO_IMAGES];
-        }
-        return {
-          settings: safeSettings,
-          categories: direct.categories,
-          products: direct.products,
-          source: 'supabase',
-        };
-      } catch {
-        // Fall through only if an Express/Worker backend might exist
-      }
-    }
-
-    const res = await fetch('/api/storefront', { method: 'GET', cache: 'no-store' });
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.includes('application/json')) {
-      throw new Error(
-        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in your Cloudflare Pages environment variables and redeploy.'
-      );
-    }
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || 'Supabase is not configured. Check your environment variables.');
-    }
+    const direct = await fetchPublicStorefrontFromSupabase();
     const safeSettings: WebsiteSettings = {
       ...INITIAL_EMPTY_SETTINGS,
-      ...(data?.settings || {}),
+      ...(direct.settings || {}),
     };
     if (!Array.isArray(safeSettings.heroImages) || safeSettings.heroImages.length === 0) {
       safeSettings.heroImages = safeSettings.heroImage
@@ -626,8 +458,8 @@ export const StoreService = {
     }
     return {
       settings: safeSettings,
-      categories: Array.isArray(data?.categories) ? data.categories : [],
-      products: Array.isArray(data?.products) ? data.products : [],
+      categories: direct.categories,
+      products: direct.products,
       source: 'supabase',
     };
   },
@@ -671,48 +503,6 @@ export const StoreService = {
   }): Promise<{ success: boolean; order?: Order; error?: string }> {
     try {
       const session = await getSupabaseSession().catch(() => null);
-
-      // When Vite build-time env vars exist or backend is known absent (Cloudflare Pages), run directly against Supabase RPC first
-      const shouldTryServerOrders = !isSupabaseConfigured() && !backendApiUnavailable;
-      if (shouldTryServerOrders) {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        if (session?.access_token) {
-          headers['Authorization'] = `Bearer ${session.access_token}`;
-        }
-
-        try {
-          const apiRes = await fetch('/api/orders', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(payload),
-            cache: 'no-store',
-          });
-          const ct = (apiRes.headers.get('content-type') || '').toLowerCase();
-          const apiData = ct.includes('application/json')
-            ? await apiRes.json().catch(() => null)
-            : null;
-          if (apiRes.ok && apiData?.success && apiData?.order) {
-            if (session?.user) {
-              await upsertCustomerProfile({
-                fullName: payload.customerName,
-                phone: payload.customerPhone,
-                email: payload.customerEmail || session.user.email || '',
-                defaultAddress: payload.deliveryAddress,
-                city: payload.city,
-                postalCode: payload.postalCode || '',
-              }).catch(() => {});
-            }
-            return { success: true, order: apiData.order as Order };
-          }
-          if (apiRes.status >= 400 && apiRes.status < 500 && apiData?.error) {
-            return { success: false, error: String(apiData.error) };
-          }
-        } catch {
-          // Fall through to direct Supabase RPC
-        }
-      }
 
       const client = await requireSupabaseClient();
       const store = await this.getStorefrontAsync();
@@ -835,15 +625,7 @@ export const StoreService = {
           return (data as Order) || null;
         }
       }
-      if (backendApiUnavailable) return null;
-      const res = await fetch(
-        `/api/orders/lookup?orderNumber=${encodeURIComponent(clean)}`,
-        { method: 'GET', cache: 'no-store' }
-      );
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok || !ct.includes('application/json')) return null;
-      const body = await res.json();
-      return body?.order || null;
+      return null;
     } catch {
       return null;
     }
@@ -855,14 +637,10 @@ export const StoreService = {
 
   // ------------------------------------------------------------------
   // USERNAME & PASSWORD ADMIN AUTHENTICATION
-  // Works seamlessly via server cookies/API OR 100% client-side on Cloudflare Pages
+  // 100% client-side: talks directly to Supabase REST/RPC from the browser
   // ------------------------------------------------------------------
   async adminGetStatus(): Promise<AdminStatusResponse> {
     try {
-      const probe = await probeBackendAvailability();
-      if (probe.available && probe.initialStatus) {
-        return probe.initialStatus;
-      }
       return await directAdminGetStatus();
     } catch (err: any) {
       return {
@@ -892,28 +670,6 @@ export const StoreService = {
     }
     if (cleanPassword.length < 8) {
       return { success: false, error: 'Password must be at least 8 characters long.' };
-    }
-
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<{
-        success?: boolean;
-        sessionToken?: string;
-        user?: AdminUserSession;
-        error?: string;
-      }>('/api/admin/setup', {
-        method: 'POST',
-        body: JSON.stringify({ username: cleanUsername, password: cleanPassword }),
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.success || !data.user) {
-          return { success: false, error: data?.error || 'Unable to complete administrator setup.' };
-        }
-        if (data.sessionToken) {
-          setAdminBearerToken(data.sessionToken);
-        }
-        return { success: true, user: data.user };
-      }
     }
 
     try {
@@ -959,33 +715,6 @@ export const StoreService = {
       return { success: false, error: 'Please enter both Administrator ID and Password.' };
     }
 
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<{
-        success?: boolean;
-        sessionToken?: string;
-        user?: AdminUserSession;
-        error?: string;
-      }>('/api/admin/login', {
-        method: 'POST',
-        body: JSON.stringify({ username: cleanUsername, password: cleanPassword }),
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.success || !data.user) {
-          return {
-            success: false,
-            error:
-              data?.error ||
-              'Invalid administrator credentials. Please check your ID and Password.',
-          };
-        }
-        if (data.sessionToken) {
-          setAdminBearerToken(data.sessionToken);
-        }
-        return { success: true, user: data.user };
-      }
-    }
-
     try {
       const rpcRes = await directSupabaseRest<{
         success?: boolean;
@@ -1029,24 +758,6 @@ export const StoreService = {
     error?: string;
   }> {
     try {
-      const probe = await probeBackendAvailability();
-      if (probe.available) {
-        const { ok, status, data, backendUnavailable } = await adminApiFetch<{
-          valid?: boolean;
-          user?: AdminUserSession;
-          error?: string;
-        }>('/api/admin/session', { method: 'GET' });
-        if (!backendUnavailable) {
-          if (!ok || !data?.valid || !data.user) {
-            if (status === 401) {
-              clearAdminBearerToken();
-            }
-            return { valid: false, error: data?.error };
-          }
-          return { valid: true, user: data.user };
-        }
-      }
-
       const token = getAdminBearerToken();
       if (!token) {
         return { valid: false };
@@ -1072,10 +783,7 @@ export const StoreService = {
 
   async adminLogoutAsync(): Promise<void> {
     const token = getAdminBearerToken();
-    const probe = await probeBackendAvailability().catch(() => ({ available: false }));
-    if (probe.available) {
-      await adminApiFetch('/api/admin/logout', { method: 'POST', body: '{}' }).catch(() => {});
-    } else if (token) {
+    if (token) {
       await directSupabaseRest('/rpc/logout_admin_session_token', {
         method: 'POST',
         body: { p_token: token },
@@ -1104,32 +812,6 @@ export const StoreService = {
     }
     if (cleanNewPassword && cleanNewPassword.length < 8) {
       return { success: false, error: 'New password must be at least 8 characters long.' };
-    }
-
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<{
-        success?: boolean;
-        sessionToken?: string;
-        user?: AdminUserSession;
-        error?: string;
-      }>('/api/admin/change-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          currentPassword,
-          newPassword: cleanNewPassword || undefined,
-          newUsername: cleanNewUsername || undefined,
-        }),
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.success) {
-          return { success: false, error: data?.error || 'Failed to update credentials.' };
-        }
-        if (data.sessionToken) {
-          setAdminBearerToken(data.sessionToken);
-        }
-        return { success: true, user: data.user };
-      }
     }
 
     try {
@@ -1164,19 +846,6 @@ export const StoreService = {
     statistics: AdminStatistics;
     storageMode: 'supabase';
   }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/dashboard', {
-        method: 'GET',
-      });
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to load dashboard data from Supabase.');
-        }
-        return data;
-      }
-    }
-
     const token = requireClientAdminToken();
     const [store, orderRows] = await Promise.all([
       directLoadStore(true, token),
@@ -1198,20 +867,6 @@ export const StoreService = {
   async adminSaveSettingsAsync(
     newSettings: Partial<WebsiteSettings>
   ): Promise<{ settings: WebsiteSettings; warning?: string }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify(newSettings),
-      });
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to save website settings to Supabase.');
-        }
-        return data;
-      }
-    }
-
     const token = requireClientAdminToken();
     const current = await directLoadStore(true, token);
     const merged: WebsiteSettings = {
@@ -1254,20 +909,6 @@ export const StoreService = {
   },
 
   async adminSaveProductAsync(product: Partial<Product>): Promise<Product> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/products', {
-        method: 'POST',
-        body: JSON.stringify(product),
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.product) {
-          throw new Error(data?.error || 'Failed to save product to Supabase.');
-        }
-        return data.product;
-      }
-    }
-
     if (!product.name?.trim()) {
       throw new Error('Product name is required.');
     }
@@ -1360,20 +1001,6 @@ export const StoreService = {
   },
 
   async adminDeleteProductAsync(id: string): Promise<{ success: boolean }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>(
-        `/api/admin/products/${encodeURIComponent(id)}`,
-        { method: 'DELETE' }
-      );
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to delete product.');
-        }
-        return { success: true };
-      }
-    }
-
     const token = requireClientAdminToken();
     await directSupabaseRest(`/products?id=eq.${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -1384,20 +1011,6 @@ export const StoreService = {
   },
 
   async adminSaveCategoryAsync(category: Partial<Category>): Promise<Category> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/categories', {
-        method: 'POST',
-        body: JSON.stringify(category),
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.category) {
-          throw new Error(data?.error || 'Failed to save category to Supabase.');
-        }
-        return data.category;
-      }
-    }
-
     if (!category.name?.trim()) {
       throw new Error('Category name is required.');
     }
@@ -1465,23 +1078,6 @@ export const StoreService = {
   },
 
   async adminReorderCategoriesAsync(categoryIds: string[]): Promise<{ success: boolean }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>(
-        '/api/admin/categories/reorder',
-        {
-          method: 'POST',
-          body: JSON.stringify({ categoryIds }),
-        }
-      );
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to reorder categories.');
-        }
-        return { success: true };
-      }
-    }
-
     const token = requireClientAdminToken();
     const now = new Date().toISOString();
     await Promise.all(
@@ -1501,23 +1097,6 @@ export const StoreService = {
     id: string,
     reassignToId?: string
   ): Promise<{ success: boolean }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>(
-        `/api/admin/categories/${encodeURIComponent(id)}`,
-        {
-          method: 'DELETE',
-          body: JSON.stringify({ reassignToId }),
-        }
-      );
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to delete category.');
-        }
-        return { success: true };
-      }
-    }
-
     const token = requireClientAdminToken();
     const store = await directLoadStore(true, token);
     const affected = store.products.filter((p) => p.categoryIds.includes(id));
@@ -1553,23 +1132,6 @@ export const StoreService = {
   ): Promise<{ success: boolean; order?: Order; error?: string }> {
     if (!VALID_ORDER_STATUSES.includes(status)) {
       return { success: false, error: 'Invalid order status.' };
-    }
-
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>(
-        `/api/admin/orders/${encodeURIComponent(orderId)}/status`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ status, note }),
-        }
-      );
-      if (!backendUnavailable) {
-        if (!ok || !data?.success) {
-          return { success: false, error: data?.error || 'Failed to update order status.' };
-        }
-        return { success: true, order: data.order };
-      }
     }
 
     try {
@@ -1630,19 +1192,6 @@ export const StoreService = {
   },
 
   async adminClearDemoOrdersAsync(): Promise<{ success: boolean; clearedCount: number }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/orders/demo', {
-        method: 'DELETE',
-      });
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to clear demo orders.');
-        }
-        return { success: true, clearedCount: Number(data?.clearedCount || 0) };
-      }
-    }
-
     const token = requireClientAdminToken();
     const rows = await directSupabaseRest<any[]>('/orders?is_demo=eq.true', {
       method: 'DELETE',
@@ -1663,24 +1212,6 @@ export const StoreService = {
     }
     if (file.size > 5 * 1024 * 1024) {
       throw new Error('Image size limit is 5MB.');
-    }
-
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('folder', cleanFolder);
-
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>('/api/admin/upload', {
-        method: 'POST',
-        body: formData,
-      });
-      if (!backendUnavailable) {
-        if (!ok || !data?.url) {
-          throw new Error(data?.error || 'Image upload failed.');
-        }
-        return { url: data.url, storage: 'supabase-storage' };
-      }
     }
 
     const cfg = await requireClientSupabaseConfig();
@@ -1729,23 +1260,6 @@ export const StoreService = {
   },
 
   async adminSeedDefaultsAsync(): Promise<{ success: boolean; storageMode: 'supabase' }> {
-    const probe = await probeBackendAvailability();
-    if (probe.available) {
-      const { ok, data, backendUnavailable } = await adminApiFetch<any>(
-        '/api/admin/seed-defaults',
-        {
-          method: 'POST',
-          body: '{}',
-        }
-      );
-      if (!backendUnavailable) {
-        if (!ok) {
-          throw new Error(data?.error || 'Failed to sync default catalog.');
-        }
-        return { success: true, storageMode: 'supabase' };
-      }
-    }
-
     const token = requireClientAdminToken();
     const defaults = createInitialStore();
     const isNumericPk = await detectNumericPkDirect(token);

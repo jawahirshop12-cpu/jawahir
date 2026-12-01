@@ -5,7 +5,7 @@ import {
   mapSupabaseOrderRow,
   mapSupabaseProductRow,
   mapSupabaseSettingsRow,
-} from '../../server/defaults';
+} from './defaults';
 
 function normalizeSupabaseUrl(raw: string): string {
   const cleaned = raw.trim().replace(/\/+$/, '').replace(/\.+$/, '');
@@ -84,39 +84,13 @@ export function getActiveSupabaseKey(): string {
   return runtimeKey;
 }
 
-let publicConfigProbeDone = false;
-
 /**
- * Ensures a configured Supabase browser client exists.
- * Uses Vite build-time VITE_SUPABASE_* variables first, and if omitted at build time,
- * safely retrieves only the public URL + publishable key from /api/public-config when a backend exists.
+ * Returns the browser Supabase client built from the Vite build-time
+ * VITE_SUPABASE_URL + VITE_SUPABASE_PUBLISHABLE_KEY variables.
+ * This application is 100% client-side and has no server config endpoint.
  */
 export async function ensureSupabaseClientAsync(): Promise<SupabaseClient | null> {
-  if (runtimeClient) return runtimeClient;
-  if (publicConfigProbeDone) return null;
-
-  publicConfigProbeDone = true;
-  try {
-    const res = await fetch('/api/public-config', { method: 'GET', cache: 'no-store' });
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (!res.ok || !contentType.includes('application/json')) return null;
-
-    const data = (await res.json()) as {
-      supabaseUrl?: string;
-      supabasePublishableKey?: string;
-    };
-    const u = normalizeSupabaseUrl(String(data?.supabaseUrl || ''));
-    const k = String(data?.supabasePublishableKey || '').trim();
-    if (isValidSupabaseConfig(u, k)) {
-      runtimeUrl = u;
-      runtimeKey = k;
-      runtimeClient = buildClient(u, k);
-      return runtimeClient;
-    }
-  } catch {
-    // ignore network failure here; caller surfaces friendly setup message
-  }
-  return null;
+  return runtimeClient;
 }
 
 export async function getActiveSupabaseConfig(): Promise<{ url: string; key: string } | null> {
@@ -471,45 +445,7 @@ export async function testSupabaseConnection(): Promise<{
 }> {
   const start = performance.now();
   try {
-    // When running without Vite build-time env vars (e.g., server-provided runtime env), check /api/health first
-    if (!isSupabaseConfigured()) {
-      try {
-        const res = await fetch('/api/health', {
-          method: 'GET',
-          cache: 'no-store',
-        });
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && contentType.includes('application/json')) {
-          const data = await res.json();
-          const latencyMs =
-            typeof data.latencyMs === 'number' && data.latencyMs > 0
-              ? data.latencyMs
-              : Math.round(performance.now() - start);
-          if (data.connected && data.hasTables) {
-            return {
-              connected: true,
-              latencyMs,
-              message: String(data.message || 'Connected to Supabase PostgreSQL.'),
-              hasTables: true,
-              storageMode: 'supabase',
-            };
-          }
-          if (data.storageMode === 'supabase') {
-            return {
-              connected: Boolean(data.connected),
-              latencyMs,
-              message: String(data.message || 'Supabase connection issue.'),
-              hasTables: Boolean(data.hasTables),
-              storageMode: 'supabase',
-            };
-          }
-        }
-      } catch {
-        // Ignore missing /api/health on static hosts like Cloudflare Pages
-      }
-    }
-
-    // Direct browser Supabase client check (works 100% client-side on Cloudflare Pages)
+    // Direct browser Supabase client check (100% client-side)
     const client = await ensureSupabaseClientAsync();
     if (client) {
       const clientStart = performance.now();

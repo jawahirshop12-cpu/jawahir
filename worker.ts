@@ -1,5 +1,3 @@
-import { handleApiRequest, type EnvRecord } from './server/api';
-
 interface AssetsBinding {
   fetch(request: Request): Promise<Response>;
 }
@@ -7,16 +5,6 @@ interface AssetsBinding {
 export interface WorkerEnv {
   ASSETS: AssetsBinding;
   [key: string]: unknown;
-}
-
-function extractEnvStrings(env: WorkerEnv): EnvRecord {
-  const out: EnvRecord = {};
-  for (const [key, val] of Object.entries(env)) {
-    if (typeof val === 'string') {
-      out[key] = val;
-    }
-  }
-  return out;
 }
 
 function applyStaticCacheHeaders(pathname: string, assetResponse: Response): Response {
@@ -49,11 +37,6 @@ function applyStaticCacheHeaders(pathname: string, assetResponse: Response): Res
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
-
-    if (url.pathname.startsWith('/api/')) {
-      return handleApiRequest(request, extractEnvStrings(env));
-    }
-
     const assetResponse = await env.ASSETS.fetch(request);
     return applyStaticCacheHeaders(url.pathname, assetResponse);
   },

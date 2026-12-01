@@ -1,6 +1,6 @@
 # FashionFlow Pro — Cloudflare Workers & Supabase Deployment Guide
 
-FashionFlow Pro uses a unified **React + Vite** frontend paired with **Supabase (PostgreSQL + Storage)** and **Cloudflare Workers (`worker.ts`)** so every admin edit, product update, image upload, setting change, credential update, and customer order persists in one shared database visible to all visitors and devices immediately.
+FashionFlow Pro is a **100% client-side React + Vite** application that talks directly to **Supabase (PostgreSQL + Auth + Storage)**. It is deployed as **Cloudflare Workers Static Assets (`dist/`)** with **no Node/Express API and no server-only secrets**, so every admin edit, product update, image upload, setting change, credential update, and customer order persists in one shared database visible to all visitors and devices immediately.
 
 ---
 
@@ -18,32 +18,25 @@ FashionFlow Pro uses a unified **React + Vite** frontend paired with **Supabase 
 ## 2. Username & Password Administrator Login
 
 1. **Existing Admin Accounts**: Your existing account(s) in `public.admin_users` (`username` and `password_hash`) remain intact and work directly at `https://your-site.com/?admin=1` across all browsers and devices.
-2. **First-Run Setup (New Empty Database Only)**: If `public.admin_users` has zero administrator rows, the login portal automatically presents **Initial Administrator Setup** (or seeds `ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` if configured in Worker Secrets). Once an admin exists, public setup is locked (`HTTP 409`).
+2. **First-Run Setup (New Empty Database Only)**: If `public.admin_users` has zero administrator rows, the login portal automatically presents **Initial Administrator Setup** and creates the first administrator directly through Supabase. Once an admin exists, public setup is locked by the `setup_initial_admin` RPC.
 3. **Credential Updates Across Devices**: Updating your username or password inside **Admin Console -> Security & Access** saves immediately to `public.admin_users` in Supabase PostgreSQL so every device reflects the change right away.
 
 ---
 
-## 3. Environment Variables: Vite Build-Time vs. Cloudflare Worker Runtime
+## 3. Environment Variables (Vite Build-Time Only)
 
-Cloudflare Workers separates **Build Variables** (baked into static Vite JS bundles during `npm run build`) from **Runtime Worker Secrets** (available inside `worker.ts` at request time).
+This application is 100% client-side. Only public Vite build variables are required — there are **no Worker runtime secrets or server variables**.
 
-### A. Vite Build Variables (Cloudflare Workers -> Settings -> Build -> Build variables, and local `.env`)
+### Vite Build Variables (Cloudflare Workers -> Settings -> Build -> Build variables, and local `.env`)
 - `VITE_SUPABASE_URL` — Your Supabase Project URL (`https://<project-ref>.supabase.co`)
 - `VITE_SUPABASE_PUBLISHABLE_KEY` — Your Supabase public Publishable Key (`sb_publishable_...` or `anon` key)
-
-*(Never place `SUPABASE_SECRET_KEY` or `SUPABASE_SERVICE_ROLE_KEY` in `VITE_*` variables or build variables.)*
-
-### B. Runtime Worker Variables & Secrets (Cloudflare Workers -> Settings -> Variables and Secrets)
-- `SUPABASE_URL` — Same Supabase Project URL (`https://<project-ref>.supabase.co`)
-- `SUPABASE_PUBLISHABLE_KEY` — Same public Publishable Key
-- `SUPABASE_SERVICE_ROLE_KEY` *(optional encrypted secret)* — Server-only secret key for direct REST/Storage operations
-- `ADMIN_SESSION_SECRET` *(optional encrypted secret, min 16 chars)* — Secret key for HMAC session tokens
+- `VITE_SUPABASE_ANON_KEY` — Optional fallback when a publishable key is not provided
 
 ---
 
-## 4. Cloudflare Workers Build & Deploy Settings
+## 4. Cloudflare Workers Static Assets Build & Deploy Settings
 
-- **Wrangler Config**: `wrangler.jsonc` (`"main": "./worker.ts"`, `"assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*"] }`)
+- **Wrangler Config**: `wrangler.jsonc` (`"main": "./worker.ts"`, `"assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application" }`)
 - **Build Command**: `npm run build`
 - **Deploy Command**: `npx wrangler deploy`
-- **Cache Rules**: `public/_headers` and `worker.ts` enforce `Cache-Control: no-store, no-cache, must-revalidate` on `/`, `/index.html`, and `/api/*`, and `public, max-age=31536000, immutable` on `/assets/*` so catalog edits and new deployments reach all visitors immediately.
+- **Cache Rules**: `public/_headers` and `worker.ts` enforce `Cache-Control: no-store, no-cache, must-revalidate` on `/` and `/index.html`, and `public, max-age=31536000, immutable` on `/assets/*` so catalog edits and new deployments reach all visitors immediately.

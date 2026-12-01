@@ -3114,7 +3114,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="bg-white border border-slate-200 p-6 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Pages Build Variables (Client-Side) &amp; Optional Server Env</h2>
+                    <h2 className="text-sm font-bold text-slate-900">Cloudflare Pages Build Variables (Client-Side)</h2>
                     <p className="text-xs text-slate-500">
                       Cloudflare Pages only needs the public <code className="bg-slate-100 px-1 font-mono-tabular">VITE_*</code> variables during build. Never put secret or service_role keys in <code className="bg-slate-100 px-1 font-mono-tabular">VITE_*</code>.
                     </p>
@@ -3122,7 +3122,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const template = `# Cloudflare Pages Build Variables (Required — Public Client-Side)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"\n\n# Optional Server / Worker Runtime Variables (Only needed if deploying worker.ts or Express)\nSUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nSUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"`;
+                      const template = `# Cloudflare Pages Build Variables (Required — Public Client-Side)\nVITE_SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY="YOUR_PUBLISHABLE_KEY"`;
                       navigator.clipboard?.writeText(template);
                       setCopiedEnvTemplate(true);
                       setTimeout(() => setCopiedEnvTemplate(false), 2000);
@@ -3137,11 +3137,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <pre className="p-4 bg-slate-950 text-emerald-400 font-mono-tabular text-xs overflow-x-auto">
 {`# Cloudflare Pages Build Variables (Public - Required for 100% Client-Side Mode)
 VITE_SUPABASE_URL="https://your-project.supabase.co"
-VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"
-
-# Optional Worker / Express Runtime Variables (Not needed on static Cloudflare Pages)
-SUPABASE_URL="https://your-project.supabase.co"
-SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"`}
+VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"`}
                 </pre>
               </div>
 

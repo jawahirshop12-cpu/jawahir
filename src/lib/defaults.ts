@@ -4,7 +4,7 @@ import type {
   OrderStatus,
   Product,
   WebsiteSettings,
-} from '../src/types';
+} from '../types';
 
 export interface StoredDatabase {
   admin: {
