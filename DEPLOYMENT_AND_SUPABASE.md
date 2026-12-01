@@ -11,6 +11,7 @@ FashionFlow Pro is a **100% client-side React + Vite** application that talks di
    - **`supabase/migrations/003_sync_existing_tables_and_rls.sql`** (creates any missing tables/columns safely without deleting data)
    - **`supabase/migrations/004_supabase_auth_and_rls_hardening.sql`** (enables strict Row Level Security, `customer_profiles`, atomic checkout, and `lookup_order_status`)
    - **`supabase/migrations/005_restore_username_auth.sql`** (preserves existing `public.admin_users` accounts and enables server-verified `admin_sessions` for username & password login across devices)
+   - **`supabase/migrations/006_admin_save_settings_rpc.sql`** (token-verified `admin_save_settings_with_token` RPC so the Settings page saves reliably even when the `x-admin-session` header is not visible to RLS policies)
 3. Verify in **Storage -> Buckets** that `fashion-assets` exists and is public (`5 MB` limit; JPEG, PNG, WEBP, AVIF).
 
 ---

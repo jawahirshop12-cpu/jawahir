@@ -84,6 +84,38 @@ export function getActiveSupabaseKey(): string {
   return runtimeKey;
 }
 
+let adminScopedRuntime: { token: string; client: SupabaseClient } | null = null;
+
+/**
+ * Returns a Supabase JS client built from the public VITE_SUPABASE_* config.
+ * When an administrator session token is present it is attached as the
+ * `x-admin-session` request header so RLS `is_admin()` policies authorize
+ * writes directly from the browser - no Worker/API server involved.
+ */
+export function getAdminScopedSupabaseClient(
+  adminSessionToken?: string | null
+): SupabaseClient {
+  if (!runtimeUrl || !runtimeKey) {
+    throw new Error(
+      'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to your environment and rebuild.'
+    );
+  }
+  const token = String(adminSessionToken || '').trim();
+  if (adminScopedRuntime && adminScopedRuntime.token === token) {
+    return adminScopedRuntime.client;
+  }
+  const client = createClient(runtimeUrl, runtimeKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: token ? { headers: { 'x-admin-session': token } } : undefined,
+  });
+  adminScopedRuntime = { token, client };
+  return client;
+}
+
 /**
  * Returns the browser Supabase client built from the Vite build-time
  * VITE_SUPABASE_URL + VITE_SUPABASE_PUBLISHABLE_KEY variables.

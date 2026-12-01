@@ -28,11 +28,14 @@ import {
   ensureSupabaseClientAsync,
   fetchPublicStorefrontFromSupabase,
   getActiveSupabaseConfig,
+  getActiveSupabaseUrl,
+  getAdminScopedSupabaseClient,
   getCurrentCustomerProfile,
   getSupabaseSession,
   requireSupabaseClient,
   upsertCustomerProfile,
 } from '../lib/supabase';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 export { HERO_IMAGE, IMG_MENS_COAT };
 
@@ -231,6 +234,17 @@ function requireClientAdminToken(): string {
   return token;
 }
 
+function getAdminWriteClient(): SupabaseClient {
+  return getAdminScopedSupabaseClient(getAdminBearerToken());
+}
+
+function throwSupabaseError(
+  error: { message?: string; code?: string } | null | undefined,
+  fallback: string
+): never {
+  throw new ClientSupabaseError(error?.message || fallback, 400, error?.code);
+}
+
 async function directSupabaseRest<T = any>(
   path: string,
   init: {
@@ -268,13 +282,9 @@ async function directSupabaseRest<T = any>(
       (data && typeof data === 'object' && (data.message || data.error_description || data.hint)) ||
       `Supabase REST error (${res.status})`;
     const code = data && typeof data === 'object' ? data.code : undefined;
-    if (res.status === 401 || res.status === 403 || code === '42501') {
-      throw new ClientSupabaseError(
-        'Administrator session expired or unauthorized. Please sign in again.',
-        401,
-        code
-      );
-    }
+    // Surface the exact Supabase/PostgREST message so the UI can show the real
+    // reason (RLS policy, expired session, invalid column, etc.) instead of a
+    // generic "session expired" mask.
     throw new ClientSupabaseError(String(rawMsg), res.status, code);
   }
 
@@ -304,6 +314,24 @@ async function detectNumericPkDirect(adminSessionToken?: string): Promise<boolea
     }
     return false;
   }
+}
+
+async function detectNumericPkWithClient(client: SupabaseClient): Promise<boolean> {
+  const cacheKey = getActiveSupabaseUrl();
+  const cached = directNumericSchemaCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const { error } = await client
+    .from('products')
+    .select('id')
+    .eq('id', 'not_a_numeric_id')
+    .limit(1);
+
+  const isBigintErr =
+    Boolean(error) &&
+    (error!.code === '22P02' || String(error!.message || '').toLowerCase().includes('bigint'));
+  directNumericSchemaCache.set(cacheKey, isBigintErr);
+  return isBigintErr;
 }
 
 function validateImageMagicBytesClient(bytes: Uint8Array, mime: string): boolean {
@@ -867,10 +895,22 @@ export const StoreService = {
   async adminSaveSettingsAsync(
     newSettings: Partial<WebsiteSettings>
   ): Promise<{ settings: WebsiteSettings; warning?: string }> {
-    const token = requireClientAdminToken();
-    const current = await directLoadStore(true, token);
+    const token = getAdminBearerToken();
+    const client = getAdminWriteClient();
+    const { data: settingsRows, error: loadError } = await client
+      .from('website_settings')
+      .select('*')
+      .eq('id', 1)
+      .limit(1);
+    if (loadError) {
+      throwSupabaseError(loadError, 'Failed to load website settings from Supabase.');
+    }
+
+    const currentSettings = settingsRows?.[0]
+      ? mapSupabaseSettingsRow(settingsRows[0])
+      : createInitialStore().settings;
     const merged: WebsiteSettings = {
-      ...current.settings,
+      ...currentSettings,
       ...newSettings,
       updatedAt: new Date().toISOString(),
     };
@@ -897,14 +937,62 @@ export const StoreService = {
     merged.pinterestUrl = sanitizeLinkUrl(merged.pinterestUrl, '');
 
     const payload = buildSettingsDbPayload(merged);
-    const rows = await directSupabaseRest<any[]>('/website_settings?on_conflict=id', {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates,return=representation',
-      body: payload,
-      adminSessionToken: token,
-    });
+
+    // Preferred path: token-verified SECURITY DEFINER RPC (migration 006).
+    // It validates the exact login session token, so it works even if the
+    // x-admin-session header is not visible to RLS policies.
+    const { data: rpcData, error: rpcError } = await client.rpc(
+      'admin_save_settings_with_token',
+      { p_token: token, p_settings: payload }
+    );
+
+    if (!rpcError) {
+      const result = rpcData as
+        | {
+            success?: boolean;
+            code?: string;
+            error?: string;
+            settings?: Record<string, unknown>;
+          }
+        | null;
+
+      if (result?.success && result.settings) {
+        return { settings: mapSupabaseSettingsRow(result.settings) };
+      }
+      if (result?.code === 'SESSION_EXPIRED' || result?.code === 'UNAUTHORIZED') {
+        throw new ClientSupabaseError(
+          result.error || 'Your administrator session expired. Please sign in again.',
+          401,
+          result.code
+        );
+      }
+      throw new ClientSupabaseError(
+        result?.error || 'Failed to save website settings.',
+        400,
+        result?.code
+      );
+    }
+
+    const rpcMissing =
+      rpcError.code === 'PGRST202' ||
+      String(rpcError.message || '')
+        .toLowerCase()
+        .includes('admin_save_settings_with_token');
+    if (!rpcMissing) {
+      throwSupabaseError(rpcError, 'Failed to save website settings.');
+    }
+
+    // Fallback for databases where migration 006 has not been applied yet.
+    const { data, error } = await client
+      .from('website_settings')
+      .upsert(payload, { onConflict: 'id' })
+      .select('*')
+      .maybeSingle();
+    if (error) {
+      throwSupabaseError(error, 'Failed to save website settings.');
+    }
     return {
-      settings: rows[0] ? mapSupabaseSettingsRow(rows[0]) : merged,
+      settings: data ? mapSupabaseSettingsRow(data) : merged,
     };
   },
 
@@ -913,9 +1001,16 @@ export const StoreService = {
       throw new Error('Product name is required.');
     }
 
-    const token = requireClientAdminToken();
+    const client = getAdminWriteClient();
     const now = new Date().toISOString();
-    const existingProducts = (await directLoadStore(true, token)).products;
+    const { data: productRows, error: loadError } = await client
+      .from('products')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (loadError) {
+      throwSupabaseError(loadError, 'Failed to load products from Supabase.');
+    }
+    const existingProducts = (productRows || []).map(mapSupabaseProductRow);
     const existing = product.id ? existingProducts.find((p) => p.id === product.id) : undefined;
 
     const cleanImages = (Array.isArray(product.images) ? product.images : existing?.images || [])
@@ -957,56 +1052,61 @@ export const StoreService = {
     };
 
     if (existing) {
-      const rows = await directSupabaseRest<any[]>(
-        `/products?id=eq.${encodeURIComponent(existing.id)}`,
-        {
-          method: 'PATCH',
-          prefer: 'return=representation',
-          body: buildProductDbPayload(productToSave, true),
-          adminSessionToken: token,
-        }
-      );
-      return rows[0] ? mapSupabaseProductRow(rows[0]) : { ...productToSave, id: existing.id };
+      const { data, error } = await client
+        .from('products')
+        .update(buildProductDbPayload(productToSave, true))
+        .eq('id', existing.id)
+        .select('*')
+        .maybeSingle();
+      if (error) {
+        throwSupabaseError(error, 'Failed to update product.');
+      }
+      return data ? mapSupabaseProductRow(data) : { ...productToSave, id: existing.id };
     }
 
-    const cfg = await requireClientSupabaseConfig();
-    const isNumericPk = await detectNumericPkDirect(token);
+    const isNumericPk = await detectNumericPkWithClient(client);
     const generatedId = `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    let rows: any[];
-    try {
-      rows = await directSupabaseRest<any[]>('/products', {
-        method: 'POST',
-        prefer: 'return=representation',
-        body: buildProductDbPayload(
-          { ...productToSave, id: isNumericPk ? '' : generatedId },
-          isNumericPk
-        ),
-        adminSessionToken: token,
-      });
-    } catch (insertErr: any) {
-      const isBigintErr =
-        !isNumericPk &&
-        (insertErr?.code === '22P02' ||
-          String(insertErr?.message || '').toLowerCase().includes('bigint'));
-      if (!isBigintErr) throw insertErr;
-      directNumericSchemaCache.set(cfg.url, true);
-      rows = await directSupabaseRest<any[]>('/products', {
-        method: 'POST',
-        prefer: 'return=representation',
-        body: buildProductDbPayload({ ...productToSave, id: '' }, true),
-        adminSessionToken: token,
-      });
+    const insertPayload = buildProductDbPayload(
+      { ...productToSave, id: isNumericPk ? '' : generatedId },
+      isNumericPk
+    );
+
+    const firstInsert = await client
+      .from('products')
+      .insert(insertPayload)
+      .select('*')
+      .maybeSingle();
+
+    if (!firstInsert.error) {
+      return firstInsert.data ? mapSupabaseProductRow(firstInsert.data) : productToSave;
     }
-    return rows[0] ? mapSupabaseProductRow(rows[0]) : productToSave;
+
+    const isBigintErr =
+      !isNumericPk &&
+      (firstInsert.error.code === '22P02' ||
+        String(firstInsert.error.message || '').toLowerCase().includes('bigint'));
+    if (!isBigintErr) {
+      throwSupabaseError(firstInsert.error, 'Failed to create product.');
+    }
+
+    directNumericSchemaCache.set(getActiveSupabaseUrl(), true);
+    const retryInsert = await client
+      .from('products')
+      .insert(buildProductDbPayload({ ...productToSave, id: '' }, true))
+      .select('*')
+      .maybeSingle();
+    if (retryInsert.error) {
+      throwSupabaseError(retryInsert.error, 'Failed to create product.');
+    }
+    return retryInsert.data ? mapSupabaseProductRow(retryInsert.data) : productToSave;
   },
 
   async adminDeleteProductAsync(id: string): Promise<{ success: boolean }> {
-    const token = requireClientAdminToken();
-    await directSupabaseRest(`/products?id=eq.${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      prefer: 'return=minimal',
-      adminSessionToken: token,
-    });
+    const client = getAdminWriteClient();
+    const { error } = await client.from('products').delete().eq('id', id);
+    if (error) {
+      throwSupabaseError(error, 'Failed to delete product.');
+    }
     return { success: true };
   },
 
