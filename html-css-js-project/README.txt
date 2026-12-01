@@ -15,6 +15,6 @@ How to Run:
 
 Admin Login:
 - Click the small lock icon in the bottom-right corner of the footer.
-- Default Administrator ID: jakaria
-- Default Password:         jakatia0177
+- Default Administrator ID: admin
+- Default Password:         change-this-password
 (You can change your ID and password anytime under Security & Access.)

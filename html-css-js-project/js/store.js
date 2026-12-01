@@ -21,8 +21,8 @@
   var IMG_TSHIRT = './assets/images/product_tshirt_apparel_1791716763573.jpg';
   var IMG_ACCESSORIES = './assets/images/product_shoes_accessories_1791716776513.jpg';
 
-  var BOOTSTRAP_USERNAME = 'jakaria';
-  var BOOTSTRAP_PASSWORD = 'jakatia0177';
+  var BOOTSTRAP_USERNAME = 'admin';
+  var BOOTSTRAP_PASSWORD = 'change-this-password';
 
   function hashSimple(str) {
     var hash = 0;

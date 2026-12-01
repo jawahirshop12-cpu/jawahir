@@ -211,6 +211,15 @@ async function probeBackendAvailability(): Promise<{
   available: boolean;
   initialStatus?: AdminStatusResponse;
 }> {
+  // On static hosting (Cloudflare Pages) there is no Express/Worker backend for
+  // /api/admin/*. As soon as a public Supabase config is available (from build
+  // time VITE_SUPABASE_URL + VITE_SUPABASE_PUBLISHABLE_KEY, or the runtime
+  // public-config probe), always talk to Supabase directly from the browser so
+  // admin status/login/session never depend on any server API route.
+  if (isSupabaseConfigured() || (await getActiveSupabaseConfig())) {
+    backendApiUnavailable = true;
+    return { available: false };
+  }
   if (backendApiUnavailable) return { available: false };
   if (backendProbePromise) return backendProbePromise;
 

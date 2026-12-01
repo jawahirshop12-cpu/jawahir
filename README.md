@@ -86,9 +86,7 @@ The checkout experience fulfills all enterprise fashion e-commerce requirements:
 ## 5. Admin Console Management
 
 - **Access**: Click the discreet lock icon at the bottom of the footer or visit `?admin=1`.
-- **Initial Bootstrap Credentials**:
-  - Username: `jakaria`
-  - Password: `jakatia0177`
+- **Initial Bootstrap Credentials**: No credentials are committed to this repository. Set `ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` as Worker/server secrets, or create the first administrator via the one-time setup screen shown when `public.admin_users` is empty.
 - **Capabilities**:
   - **Overview**: Real sales vs. demo sample orders, low-stock alerts, fulfillment KPIs.
   - **Products**: Add, edit, publish/unpublish, manage sizes & hex colors, upload images, delete garments.
