@@ -484,13 +484,25 @@ export async function testSupabaseConnection(): Promise<{
       const { error } = await client.from('website_settings').select('shop_name').limit(1);
       const clientLatency = Math.round(performance.now() - clientStart);
       if (!error) {
-        const [authRpc, lookupRpc] = await Promise.all([
+        const [authRpc, lookupRpc, settingsRpc, dashboardRpc] = await Promise.all([
           client.rpc('get_admin_auth_status'),
           client.rpc('lookup_order_status', { p_order_number: '__HEALTH_CHECK__' }),
+          client.rpc('admin_save_settings_with_token', { p_token: '', p_settings: {} }),
+          client.rpc('admin_get_dashboard_with_token', { p_token: '' }),
         ]);
         const missingMigrations: string[] = [];
-        if (lookupRpc.error) missingMigrations.push('004_supabase_auth_and_rls_hardening.sql');
-        if (authRpc.error) missingMigrations.push('005_restore_username_auth.sql');
+        if (lookupRpc.error?.code === 'PGRST202') {
+          missingMigrations.push('004_supabase_auth_and_rls_hardening.sql');
+        }
+        if (authRpc.error?.code === 'PGRST202') {
+          missingMigrations.push('005_restore_username_auth.sql');
+        }
+        if (settingsRpc.error?.code === 'PGRST202') {
+          missingMigrations.push('006_admin_save_settings_rpc.sql');
+        }
+        if (dashboardRpc.error?.code === 'PGRST202') {
+          missingMigrations.push('007_admin_orders_and_catalog_rpcs.sql');
+        }
 
         const note =
           missingMigrations.length > 0

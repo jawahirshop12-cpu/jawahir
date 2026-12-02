@@ -873,8 +873,72 @@ export const StoreService = {
     orders: Order[];
     statistics: AdminStatistics;
     storageMode: 'supabase';
+    warning?: string;
   }> {
     const token = requireClientAdminToken();
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+        settings?: Record<string, unknown> | null;
+        categories?: any[];
+        products?: any[];
+        orders?: any[];
+      }>('/rpc/admin_get_dashboard_with_token', {
+        method: 'POST',
+        body: { p_token: token },
+      });
+
+      if (!rpcRes?.success) {
+        if (rpcRes?.code === 'SESSION_EXPIRED' || rpcRes?.code === 'UNAUTHORIZED') {
+          clearAdminBearerToken();
+          throw new ClientSupabaseError(
+            rpcRes.error || 'Your administrator session expired. Please sign in again.',
+            401,
+            rpcRes.code
+          );
+        }
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to load dashboard data from Supabase.',
+          400,
+          rpcRes?.code
+        );
+      }
+
+      const fallbackSettings = createInitialStore().settings;
+      const settings = rpcRes.settings
+        ? mapSupabaseSettingsRow(rpcRes.settings)
+        : fallbackSettings;
+      const categories = (Array.isArray(rpcRes.categories) ? rpcRes.categories : []).map(
+        mapSupabaseCategoryRow
+      );
+      const products = (Array.isArray(rpcRes.products) ? rpcRes.products : []).map(
+        mapSupabaseProductRow
+      );
+      const orders = (Array.isArray(rpcRes.orders) ? rpcRes.orders : []).map(
+        mapSupabaseOrderRow
+      );
+
+      return {
+        settings,
+        categories,
+        products,
+        orders,
+        statistics: computeStatistics(products, orders),
+        storageMode: 'supabase',
+      };
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_get_dashboard_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
     const [store, orderRows] = await Promise.all([
       directLoadStore(true, token),
       directSupabaseRest<any[]>('/orders?select=*&order=created_at.desc', {
@@ -889,6 +953,8 @@ export const StoreService = {
       orders,
       statistics: computeStatistics(store.products, orders),
       storageMode: 'supabase',
+      warning:
+        'Run supabase/migrations/007_admin_orders_and_catalog_rpcs.sql in Supabase SQL Editor so customer orders and admin updates load reliably across all sessions.',
     };
   },
 
@@ -1001,8 +1067,85 @@ export const StoreService = {
       throw new Error('Product name is required.');
     }
 
-    const client = getAdminWriteClient();
+    const token = requireClientAdminToken();
     const now = new Date().toISOString();
+
+    const cleanImages = (Array.isArray(product.images) ? product.images : [])
+      .map((u) => sanitizeImageUrl(u))
+      .filter(Boolean);
+
+    const productToSave: Product = {
+      id: product.id ? String(product.id) : '',
+      name: product.name.trim(),
+      sku: (product.sku || `FFP-${Date.now().toString().slice(-4)}`).trim(),
+      description: product.description ?? '',
+      price: Math.max(0, Number(product.price ?? 100)),
+      originalPrice:
+        product.originalPrice != null && Number(product.originalPrice) >= 0
+          ? Number(product.originalPrice)
+          : null,
+      images: cleanImages.length > 0 ? cleanImages : [HERO_IMAGE],
+      categoryIds: Array.isArray(product.categoryIds) ? product.categoryIds.map(String) : [],
+      sizes:
+        Array.isArray(product.sizes) && product.sizes.length > 0
+          ? product.sizes
+          : ['S', 'M', 'L'],
+      colors:
+        Array.isArray(product.colors) && product.colors.length > 0
+          ? product.colors
+          : [{ name: 'Default', hex: '#222222' }],
+      stock: Math.max(0, Math.floor(Number(product.stock ?? 10))),
+      featured: product.featured ?? false,
+      newArrival: product.newArrival ?? true,
+      onSale: product.onSale ?? false,
+      published: product.published ?? true,
+      isDemo: product.isDemo ?? false,
+      createdAt: product.createdAt || now,
+      updatedAt: now,
+    };
+
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+        product?: Record<string, unknown>;
+      }>('/rpc/admin_save_product_with_token', {
+        method: 'POST',
+        body: {
+          p_token: token,
+          p_product: buildProductDbPayload(productToSave, !productToSave.id),
+        },
+      });
+
+      if (!rpcRes?.success || !rpcRes.product) {
+        if (rpcRes?.code === 'SESSION_EXPIRED' || rpcRes?.code === 'UNAUTHORIZED') {
+          throw new ClientSupabaseError(
+            rpcRes.error || 'Your administrator session expired. Please sign in again.',
+            401,
+            rpcRes.code
+          );
+        }
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to save product.',
+          400,
+          rpcRes?.code
+        );
+      }
+
+      return mapSupabaseProductRow(rpcRes.product);
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_save_product_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
+    const client = getAdminWriteClient();
     const { data: productRows, error: loadError } = await client
       .from('products')
       .select('*')
@@ -1012,44 +1155,6 @@ export const StoreService = {
     }
     const existingProducts = (productRows || []).map(mapSupabaseProductRow);
     const existing = product.id ? existingProducts.find((p) => p.id === product.id) : undefined;
-
-    const cleanImages = (Array.isArray(product.images) ? product.images : existing?.images || [])
-      .map((u) => sanitizeImageUrl(u))
-      .filter(Boolean);
-
-    const productToSave: Product = {
-      id: existing?.id || '',
-      name: product.name.trim(),
-      sku: (product.sku || existing?.sku || `FFP-${Date.now().toString().slice(-4)}`).trim(),
-      description: product.description ?? existing?.description ?? '',
-      price: Math.max(0, Number(product.price ?? existing?.price ?? 100)),
-      originalPrice:
-        product.originalPrice !== undefined
-          ? product.originalPrice != null && Number(product.originalPrice) >= 0
-            ? Number(product.originalPrice)
-            : null
-          : existing?.originalPrice ?? null,
-      images: cleanImages.length > 0 ? cleanImages : [HERO_IMAGE],
-      categoryIds: Array.isArray(product.categoryIds)
-        ? product.categoryIds.map(String)
-        : existing?.categoryIds || [],
-      sizes:
-        Array.isArray(product.sizes) && product.sizes.length > 0
-          ? product.sizes
-          : existing?.sizes || ['S', 'M', 'L'],
-      colors:
-        Array.isArray(product.colors) && product.colors.length > 0
-          ? product.colors
-          : existing?.colors || [{ name: 'Default', hex: '#222222' }],
-      stock: Math.max(0, Math.floor(Number(product.stock ?? existing?.stock ?? 10))),
-      featured: product.featured ?? existing?.featured ?? false,
-      newArrival: product.newArrival ?? existing?.newArrival ?? true,
-      onSale: product.onSale ?? existing?.onSale ?? false,
-      published: product.published ?? existing?.published ?? true,
-      isDemo: existing?.isDemo ?? false,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
 
     if (existing) {
       const { data, error } = await client
@@ -1061,7 +1166,14 @@ export const StoreService = {
       if (error) {
         throwSupabaseError(error, 'Failed to update product.');
       }
-      return data ? mapSupabaseProductRow(data) : { ...productToSave, id: existing.id };
+      if (!data) {
+        throw new ClientSupabaseError(
+          'Product update was blocked by RLS or your administrator session expired. Run migration 007 and sign in again.',
+          403,
+          'RLS_BLOCKED'
+        );
+      }
+      return mapSupabaseProductRow(data);
     }
 
     const isNumericPk = await detectNumericPkWithClient(client);
@@ -1078,7 +1190,14 @@ export const StoreService = {
       .maybeSingle();
 
     if (!firstInsert.error) {
-      return firstInsert.data ? mapSupabaseProductRow(firstInsert.data) : productToSave;
+      if (!firstInsert.data) {
+        throw new ClientSupabaseError(
+          'Product insert returned no rows. Run migration 007 and sign in again.',
+          403,
+          'RLS_BLOCKED'
+        );
+      }
+      return mapSupabaseProductRow(firstInsert.data);
     }
 
     const isBigintErr =
@@ -1098,14 +1217,69 @@ export const StoreService = {
     if (retryInsert.error) {
       throwSupabaseError(retryInsert.error, 'Failed to create product.');
     }
-    return retryInsert.data ? mapSupabaseProductRow(retryInsert.data) : productToSave;
+    if (!retryInsert.data) {
+      throw new ClientSupabaseError(
+        'Product insert returned no rows. Run migration 007 and sign in again.',
+        403,
+        'RLS_BLOCKED'
+      );
+    }
+    return mapSupabaseProductRow(retryInsert.data);
   },
 
   async adminDeleteProductAsync(id: string): Promise<{ success: boolean }> {
+    const token = requireClientAdminToken();
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+      }>('/rpc/admin_delete_product_with_token', {
+        method: 'POST',
+        body: { p_token: token, p_product_id: id },
+      });
+
+      if (!rpcRes?.success) {
+        if (rpcRes?.code === 'SESSION_EXPIRED' || rpcRes?.code === 'UNAUTHORIZED') {
+          throw new ClientSupabaseError(
+            rpcRes.error || 'Your administrator session expired. Please sign in again.',
+            401,
+            rpcRes.code
+          );
+        }
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to delete product.',
+          400,
+          rpcRes?.code
+        );
+      }
+      return { success: true };
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_delete_product_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
     const client = getAdminWriteClient();
-    const { error } = await client.from('products').delete().eq('id', id);
+    const { data, error } = await client
+      .from('products')
+      .delete()
+      .eq('id', id)
+      .select('id');
     if (error) {
       throwSupabaseError(error, 'Failed to delete product.');
+    }
+    if (!data || data.length === 0) {
+      throw new ClientSupabaseError(
+        'Product deletion was blocked by RLS or your administrator session expired. Run migration 007 and sign in again.',
+        403,
+        'RLS_BLOCKED'
+      );
     }
     return { success: true };
   },
@@ -1116,8 +1290,6 @@ export const StoreService = {
     }
 
     const token = requireClientAdminToken();
-    const store = await directLoadStore(true, token);
-    const existing = category.id ? store.categories.find((c) => c.id === category.id) : undefined;
     const name = category.name.trim();
     const slug =
       (category.slug || '').trim() ||
@@ -1128,13 +1300,61 @@ export const StoreService = {
       `cat-${Date.now()}`;
 
     const categoryToSave: Category = {
-      id: existing?.id || `cat-${slug}-${Date.now().toString(36).slice(-4)}`,
+      id: category.id ? String(category.id) : '',
       name,
       slug,
-      description: category.description ?? existing?.description ?? '',
-      image: sanitizeImageUrl(category.image ?? existing?.image, IMG_MENS_COAT) || IMG_MENS_COAT,
+      description: category.description ?? '',
+      image: sanitizeImageUrl(category.image, IMG_MENS_COAT) || IMG_MENS_COAT,
+      displayOrder: category.displayOrder ?? 1,
+      featured: category.featured ?? true,
+    };
+
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+        category?: Record<string, unknown>;
+      }>('/rpc/admin_save_category_with_token', {
+        method: 'POST',
+        body: {
+          p_token: token,
+          p_category: buildCategoryDbPayload(categoryToSave, !categoryToSave.id),
+        },
+      });
+
+      if (!rpcRes?.success || !rpcRes.category) {
+        if (rpcRes?.code === 'SESSION_EXPIRED' || rpcRes?.code === 'UNAUTHORIZED') {
+          throw new ClientSupabaseError(
+            rpcRes.error || 'Your administrator session expired. Please sign in again.',
+            401,
+            rpcRes.code
+          );
+        }
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to save category.',
+          400,
+          rpcRes?.code
+        );
+      }
+      return mapSupabaseCategoryRow(rpcRes.category);
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_save_category_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
+    const store = await directLoadStore(true, token);
+    const existing = category.id ? store.categories.find((c) => c.id === category.id) : undefined;
+    const fallbackCategory: Category = {
+      ...categoryToSave,
+      id: existing?.id || `cat-${slug}-${Date.now().toString(36).slice(-4)}`,
       displayOrder: category.displayOrder ?? existing?.displayOrder ?? store.categories.length + 1,
-      featured: category.featured ?? existing?.featured ?? true,
     };
 
     if (existing) {
@@ -1143,11 +1363,11 @@ export const StoreService = {
         {
           method: 'PATCH',
           prefer: 'return=representation',
-          body: buildCategoryDbPayload(categoryToSave, true),
+          body: buildCategoryDbPayload(fallbackCategory, true),
           adminSessionToken: token,
         }
       );
-      return rows[0] ? mapSupabaseCategoryRow(rows[0]) : categoryToSave;
+      return rows[0] ? mapSupabaseCategoryRow(rows[0]) : fallbackCategory;
     }
 
     const cfg = await requireClientSupabaseConfig();
@@ -1157,7 +1377,7 @@ export const StoreService = {
       rows = await directSupabaseRest<any[]>('/categories', {
         method: 'POST',
         prefer: 'return=representation',
-        body: buildCategoryDbPayload(categoryToSave, isNumericPk),
+        body: buildCategoryDbPayload(fallbackCategory, isNumericPk),
         adminSessionToken: token,
       });
     } catch (insertErr: any) {
@@ -1170,15 +1390,43 @@ export const StoreService = {
       rows = await directSupabaseRest<any[]>('/categories', {
         method: 'POST',
         prefer: 'return=representation',
-        body: buildCategoryDbPayload(categoryToSave, true),
+        body: buildCategoryDbPayload(fallbackCategory, true),
         adminSessionToken: token,
       });
     }
-    return rows[0] ? mapSupabaseCategoryRow(rows[0]) : categoryToSave;
+    return rows[0] ? mapSupabaseCategoryRow(rows[0]) : fallbackCategory;
   },
 
   async adminReorderCategoriesAsync(categoryIds: string[]): Promise<{ success: boolean }> {
     const token = requireClientAdminToken();
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+      }>('/rpc/admin_reorder_categories_with_token', {
+        method: 'POST',
+        body: { p_token: token, p_category_ids: categoryIds },
+      });
+      if (!rpcRes?.success) {
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to reorder categories.',
+          rpcRes?.code === 'SESSION_EXPIRED' ? 401 : 400,
+          rpcRes?.code
+        );
+      }
+      return { success: true };
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_reorder_categories_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
     const now = new Date().toISOString();
     await Promise.all(
       categoryIds.map((id, idx) =>
@@ -1198,6 +1446,38 @@ export const StoreService = {
     reassignToId?: string
   ): Promise<{ success: boolean }> {
     const token = requireClientAdminToken();
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        code?: string;
+        error?: string;
+      }>('/rpc/admin_delete_category_with_token', {
+        method: 'POST',
+        body: {
+          p_token: token,
+          p_category_id: id,
+          p_reassign_to_id: reassignToId || 'none',
+        },
+      });
+      if (!rpcRes?.success) {
+        throw new ClientSupabaseError(
+          rpcRes?.error || 'Failed to delete category.',
+          rpcRes?.code === 'SESSION_EXPIRED' ? 401 : 400,
+          rpcRes?.code
+        );
+      }
+      return { success: true };
+    } catch (err: any) {
+      const rpcMissing =
+        err?.code === 'PGRST202' ||
+        String(err?.message || '')
+          .toLowerCase()
+          .includes('admin_delete_category_with_token');
+      if (!rpcMissing) {
+        throw err;
+      }
+    }
+
     const store = await directLoadStore(true, token);
     const affected = store.products.filter((p) => p.categoryIds.includes(id));
     const now = new Date().toISOString();
@@ -1236,6 +1516,41 @@ export const StoreService = {
 
     try {
       const token = requireClientAdminToken();
+
+      try {
+        const rpcRes = await directSupabaseRest<{
+          success?: boolean;
+          code?: string;
+          error?: string;
+          order?: Record<string, unknown>;
+        }>('/rpc/admin_update_order_status_with_token', {
+          method: 'POST',
+          body: {
+            p_token: token,
+            p_order_id: orderId,
+            p_status: status,
+            p_note: note?.trim() || null,
+          },
+        });
+
+        if (!rpcRes?.success || !rpcRes.order) {
+          return {
+            success: false,
+            error: rpcRes?.error || 'Failed to update order status.',
+          };
+        }
+        return { success: true, order: mapSupabaseOrderRow(rpcRes.order) };
+      } catch (rpcErr: any) {
+        const rpcMissing =
+          rpcErr?.code === 'PGRST202' ||
+          String(rpcErr?.message || '')
+            .toLowerCase()
+            .includes('admin_update_order_status_with_token');
+        if (!rpcMissing) {
+          throw rpcErr;
+        }
+      }
+
       const now = new Date().toISOString();
       const cleanNote =
         (note || '').trim() || `Status updated to ${status} by administrator.`;
@@ -1293,6 +1608,30 @@ export const StoreService = {
 
   async adminClearDemoOrdersAsync(): Promise<{ success: boolean; clearedCount: number }> {
     const token = requireClientAdminToken();
+    try {
+      const rpcRes = await directSupabaseRest<{
+        success?: boolean;
+        error?: string;
+        clearedCount?: number;
+      }>('/rpc/admin_clear_demo_orders_with_token', {
+        method: 'POST',
+        body: { p_token: token },
+      });
+      if (!rpcRes?.success) {
+        throw new Error(rpcRes?.error || 'Failed to clear demo orders.');
+      }
+      return { success: true, clearedCount: Number(rpcRes.clearedCount || 0) };
+    } catch (rpcErr: any) {
+      const rpcMissing =
+        rpcErr?.code === 'PGRST202' ||
+        String(rpcErr?.message || '')
+          .toLowerCase()
+          .includes('admin_clear_demo_orders_with_token');
+      if (!rpcMissing) {
+        throw rpcErr;
+      }
+    }
+
     const rows = await directSupabaseRest<any[]>('/orders?is_demo=eq.true', {
       method: 'DELETE',
       prefer: 'return=representation',

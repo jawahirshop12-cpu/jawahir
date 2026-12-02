@@ -92,6 +92,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [orders, setOrders] = useState<Order[]>([]);
   const [statistics, setStatistics] = useState<AdminStatistics | null>(null);
   const [storageMode, setStorageMode] = useState<'supabase' | 'unconfigured'>('unconfigured');
+  const [dashboardWarning, setDashboardWarning] = useState<string | null>(null);
 
   // Supabase Integration & Migration state
   const [supabaseTesting, setSupabaseTesting] = useState(false);
@@ -182,6 +183,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setOrders(data.orders);
       setStatistics(data.statistics);
       setStorageMode(data.storageMode);
+      setDashboardWarning(data.warning || null);
     } catch (err: any) {
       showNotification('error', err?.message || 'Failed to load dashboard data from Supabase.');
     }
@@ -1065,6 +1067,27 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 className="px-3.5 py-1.5 text-xs font-semibold bg-amber-900 text-white hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0"
               >
                 Change Password Now
+              </button>
+            )}
+          </div>
+        )}
+
+        {dashboardWarning && (
+          <div
+            role="alert"
+            className="bg-amber-50 border-b border-amber-200 px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-xs text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>{dashboardWarning}</span>
+            </div>
+            {activeTab !== 'supabase' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('supabase')}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-amber-900 text-white hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                View SQL Setup
               </button>
             )}
           </div>
@@ -3078,9 +3101,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-2">
                   <div className="p-4 bg-slate-50 border border-slate-200 space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Step 1</span>
-                    <h3 className="text-xs font-bold text-slate-900">Run Migrations 003–005</h3>
+                    <h3 className="text-xs font-bold text-slate-900">Run Migrations 003–007</h3>
                     <p className="text-[11px] text-slate-600">
-                      Run <code className="bg-slate-200 px-1 text-[10px]">003</code>, <code className="bg-slate-200 px-1 text-[10px]">004</code>, and <code className="bg-slate-200 px-1 text-[10px]">005_restore_username_auth.sql</code> in Supabase SQL Editor.
+                      Run <code className="bg-slate-200 px-1 text-[10px]">003</code> through <code className="bg-slate-200 px-1 text-[10px]">007_admin_orders_and_catalog_rpcs.sql</code> in Supabase SQL Editor.
                     </p>
                   </div>
 
@@ -3146,17 +3169,17 @@ VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"`}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
-                      SQL Migrations &amp; RLS Policies (003, 004 &amp; 005)
+                      SQL Migrations &amp; RLS Policies (003–007)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Preserves existing <code className="bg-slate-100 px-1 font-mono-tabular">public.admin_users</code> username/password login, enables <code className="bg-slate-100 px-1 font-mono-tabular">public.is_admin()</code>, strict RLS policies, <code className="bg-slate-100 px-1 font-mono-tabular">fashion-assets</code> storage rules, and atomic <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code>.
+                      Preserves existing <code className="bg-slate-100 px-1 font-mono-tabular">public.admin_users</code> username/password login, enables token-verified admin orders, catalog &amp; settings RPCs, <code className="bg-slate-100 px-1 font-mono-tabular">fashion-assets</code> storage rules, and atomic <code className="bg-slate-100 px-1 font-mono-tabular">create_verified_order</code>.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        const sqlSnippet = `-- Run 003_sync_existing_tables_and_rls.sql, 004_supabase_auth_and_rls_hardening.sql, and 005_restore_username_auth.sql in Supabase SQL Editor.`;
+                        const sqlSnippet = `-- Run 003 through 007_admin_orders_and_catalog_rpcs.sql in Supabase SQL Editor.`;
                         navigator.clipboard?.writeText(sqlSnippet);
                         setCopiedMigrationSql(true);
                         setTimeout(() => setCopiedMigrationSql(false), 2000);
@@ -3174,7 +3197,9 @@ VITE_SUPABASE_PUBLISHABLE_KEY="your-public-publishable-key"`}
                   <p className="text-emerald-400">supabase/migrations/003_sync_existing_tables_and_rls.sql</p>
                   <p className="text-emerald-400">supabase/migrations/004_supabase_auth_and_rls_hardening.sql</p>
                   <p className="text-emerald-400">supabase/migrations/005_restore_username_auth.sql</p>
-                  <p className="text-amber-300">-- Restores secure username/password login via server-verified sessions without deleting or altering existing admin accounts.</p>
+                  <p className="text-emerald-400">supabase/migrations/006_admin_save_settings_rpc.sql</p>
+                  <p className="text-emerald-400">supabase/migrations/007_admin_orders_and_catalog_rpcs.sql</p>
+                  <p className="text-amber-300">-- Ensures customer orders and admin edits sync reliably without depending on custom headers in RLS.</p>
                 </div>
               </div>
 

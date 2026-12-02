@@ -32,6 +32,14 @@ import { CheckoutPage } from './components/CheckoutPage';
 import { AdminConsole } from './components/AdminConsole';
 
 const CART_KEY = 'fashionflow_cart_items';
+const RECENT_ORDERS_KEY = 'fashionflow_recent_orders';
+
+interface RecentOrderSummary {
+  orderNumber: string;
+  total: number;
+  itemCount: number;
+  createdAt: string;
+}
 
 export default function App() {
   const [storeData, setStoreData] = useState<{
@@ -97,6 +105,15 @@ export default function App() {
       return [];
     }
   });
+  const [recentOrders, setRecentOrders] = useState<RecentOrderSummary[]>(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_ORDERS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
 
   // Order Lookup & Customer Orders Modal
@@ -123,6 +140,14 @@ export default function App() {
       // ignore
     }
   }, [cart]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_ORDERS_KEY, JSON.stringify(recentOrders));
+    } catch {
+      // ignore
+    }
+  }, [recentOrders]);
 
   const refreshStore = useCallback(async () => {
     try {
@@ -339,14 +364,15 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLookupOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!lookupNumberInput.trim()) return;
+  const runOrderLookup = useCallback(async (orderNum: string) => {
+    const clean = orderNum.trim();
+    if (!clean) return;
+    setLookupNumberInput(clean);
     setLookupError(null);
     setLookupResult(null);
     setLookupLoading(true);
     try {
-      const order = await StoreService.lookupOrderAsync(lookupNumberInput.trim());
+      const order = await StoreService.lookupOrderAsync(clean);
       if (!order) {
         setLookupError('No order found matching that order reference.');
       } else {
@@ -357,6 +383,11 @@ export default function App() {
     } finally {
       setLookupLoading(false);
     }
+  }, []);
+
+  const handleLookupOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runOrderLookup(lookupNumberInput);
   };
 
   const refreshCustomerOrdersAndProfile = useCallback(async () => {
@@ -503,8 +534,23 @@ export default function App() {
           setViewMode('store');
           refreshStore();
         }}
-        onOrderSuccess={(_order, source) => {
+        onOrderSuccess={(placedOrder, source) => {
           if (source === 'cart') setCart([]);
+          const itemCount = Array.isArray(placedOrder.items)
+            ? placedOrder.items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0)
+            : 1;
+          setRecentOrders((prev) => {
+            const next: RecentOrderSummary[] = [
+              {
+                orderNumber: placedOrder.orderNumber,
+                total: Number(placedOrder.total || 0),
+                itemCount,
+                createdAt: placedOrder.createdAt || new Date().toISOString(),
+              },
+              ...prev.filter((o) => o.orderNumber !== placedOrder.orderNumber),
+            ];
+            return next.slice(0, 5);
+          });
           refreshStore();
         }}
       />
@@ -1132,7 +1178,7 @@ export default function App() {
               </div>
 
               {cart.length === 0 ? (
-                <div className="py-16 text-center space-y-3">
+                <div className="py-12 text-center space-y-4">
                   <p className="text-sm text-stone-500">Your bag is currently empty.</p>
                   <button
                     type="button"
@@ -1141,6 +1187,43 @@ export default function App() {
                   >
                     Browse Collection
                   </button>
+                  {recentOrders.length > 0 && (
+                    <div className="pt-6 mt-6 border-t border-stone-200 text-left space-y-2.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                        Recently Placed Orders
+                      </p>
+                      <div className="space-y-2">
+                        {recentOrders.map((ord) => (
+                          <div
+                            key={ord.orderNumber}
+                            className="p-3 bg-stone-50 border border-stone-200 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div>
+                              <p className="font-mono-tabular font-bold text-stone-900">
+                                {ord.orderNumber}
+                              </p>
+                              <p className="text-[11px] text-stone-500">
+                                {ord.itemCount} item(s) · {settings.currencySymbol}
+                                {ord.total.toFixed(2)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCartDrawerOpen(false);
+                                setOrderModalTab('lookup');
+                                setOrderLookupOpen(true);
+                                runOrderLookup(ord.orderNumber);
+                              }}
+                              className="px-3 py-1.5 bg-stone-900 text-white text-[11px] font-semibold hover:bg-stone-800 whitespace-nowrap shrink-0"
+                            >
+                              Track Order
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-stone-200">
@@ -1308,6 +1391,26 @@ export default function App() {
                     {lookupLoading ? '...' : 'Check'}
                   </button>
                 </form>
+
+                {recentOrders.length > 0 && !lookupResult && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-stone-500 block">
+                      Recent order references on this device:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {recentOrders.map((ord) => (
+                        <button
+                          key={ord.orderNumber}
+                          type="button"
+                          onClick={() => runOrderLookup(ord.orderNumber)}
+                          className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-[11px] font-mono-tabular text-stone-800"
+                        >
+                          {ord.orderNumber}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {lookupError && (
                   <p className="text-xs text-red-700 bg-red-50 p-3 border border-red-200">{lookupError}</p>
