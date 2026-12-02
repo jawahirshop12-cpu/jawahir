@@ -633,6 +633,7 @@ export default function App() {
     [trackedOrders]
   );
   const activeOrdersCount = activeOrders.length;
+  const totalBagBadgeCount = totalCartCount + activeOrdersCount;
 
   // VIEW: ADMIN CONSOLE
   if (viewMode === 'admin') {
@@ -779,21 +780,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setCartDrawerOpen(true)}
-              aria-label={`Shopping bag with ${totalCartCount} items${
-                activeOrdersCount > 0
-                  ? ` and ${activeOrdersCount} active order${activeOrdersCount === 1 ? '' : 's'}`
-                  : ''
+              aria-label={`Shopping bag with ${totalBagBadgeCount} item${
+                totalBagBadgeCount === 1 ? '' : 's'
               }`}
               className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-stone-900 text-white hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="w-3.5 h-3.5" />
               <span>Bag</span>
-              <span className="font-mono-tabular">({totalCartCount})</span>
-              {activeOrdersCount > 0 && (
-                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular bg-amber-400 text-stone-950 font-bold">
-                  {activeOrdersCount} {activeOrdersCount === 1 ? 'Order' : 'Orders'}
-                </span>
-              )}
+              <span className="font-mono-tabular">({totalBagBadgeCount})</span>
             </button>
           </div>
         </div>
@@ -1310,13 +1304,8 @@ export default function App() {
                 <div className="flex items-center gap-2 flex-wrap">
                   <ShoppingBag className="w-4 h-4 text-stone-900" />
                   <h2 className="text-lg font-serif-display font-semibold text-stone-900">
-                    Shopping Bag ({totalCartCount})
+                    Shopping Bag ({totalBagBadgeCount})
                   </h2>
-                  {activeOrdersCount > 0 && (
-                    <span className="px-2 py-0.5 text-[11px] font-mono-tabular font-semibold bg-amber-100 text-amber-900 border border-amber-300">
-                      {activeOrdersCount} Active {activeOrdersCount === 1 ? 'Order' : 'Orders'}
-                    </span>
-                  )}
                 </div>
                 <button
                   type="button"
