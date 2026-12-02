@@ -534,7 +534,7 @@ export default function App() {
 
       {/* Top Bar Header */}
       <header className="sticky top-0 z-30 bg-[#FAF9F6]/95 backdrop-blur-sm border-b border-stone-200">
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-8 px-6 py-4">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 py-4">
           <a
             href="#top"
             onClick={(e) => {
@@ -542,18 +542,22 @@ export default function App() {
               setSelectedCategoryId('all');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="text-xl font-serif-display font-bold tracking-wider text-stone-900 whitespace-nowrap shrink-0 flex items-center gap-2.5"
+            className="text-lg sm:text-xl font-serif-display font-bold tracking-wider text-stone-900 min-w-0 flex items-center gap-2.5"
           >
-            {settings.logoUrl ? (
+            {settings.logoUrl && (
               <img
+                key={settings.logoUrl}
                 src={settings.logoUrl}
-                alt={settings.shopName}
+                alt=""
+                aria-hidden="true"
                 referrerPolicy="no-referrer"
-                className="h-7 w-auto object-contain"
+                onError={(e) => {
+                  e.currentTarget.classList.add('hidden');
+                }}
+                className="h-7 w-auto object-contain shrink-0"
               />
-            ) : (
-              settings.shopName
             )}
+            <span className="truncate">{settings.shopName}</span>
           </a>
 
           <nav
