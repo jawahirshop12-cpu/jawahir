@@ -640,23 +640,31 @@ export const StoreService = {
     }
   },
 
-  async lookupOrderAsync(orderNumber: string): Promise<Order | null> {
+  async lookupOrderDetailedAsync(
+    orderNumber: string
+  ): Promise<{ order: Order | null; error?: string }> {
     const clean = orderNumber.trim();
-    if (!clean) return null;
+    if (!clean) return { order: null };
     try {
       const client = await ensureSupabaseClientAsync();
-      if (client) {
-        const { data, error } = await client.rpc('lookup_order_status', {
-          p_order_number: clean,
-        });
-        if (!error) {
-          return (data as Order) || null;
-        }
+      if (!client) {
+        return { order: null, error: 'Supabase is not configured.' };
       }
-      return null;
-    } catch {
-      return null;
+      const { data, error } = await client.rpc('lookup_order_status', {
+        p_order_number: clean,
+      });
+      if (error) {
+        return { order: null, error: error.message || 'Unable to verify order.' };
+      }
+      return { order: (data as Order) || null };
+    } catch (err: any) {
+      return { order: null, error: err?.message || 'Network error verifying order.' };
     }
+  },
+
+  async lookupOrderAsync(orderNumber: string): Promise<Order | null> {
+    const res = await this.lookupOrderDetailedAsync(orderNumber);
+    return res.order;
   },
 
   async getCustomerProfileForCheckout() {
@@ -1638,6 +1646,80 @@ export const StoreService = {
       adminSessionToken: token,
     });
     return { success: true, clearedCount: rows.length };
+  },
+
+  async adminDeleteOrderAsync(
+    orderId: string
+  ): Promise<{ success: boolean; error?: string }> {
+    const cleanId = String(orderId || '').trim();
+    if (!cleanId) {
+      return { success: false, error: 'Order ID is required.' };
+    }
+
+    try {
+      const token = requireClientAdminToken();
+
+      try {
+        const rpcRes = await directSupabaseRest<{
+          success?: boolean;
+          code?: string;
+          error?: string;
+        }>('/rpc/admin_delete_order_with_token', {
+          method: 'POST',
+          body: { p_token: token, p_order_id: cleanId },
+        });
+        if (!rpcRes?.success) {
+          if (rpcRes?.code === 'SESSION_EXPIRED' || rpcRes?.code === 'UNAUTHORIZED') {
+            clearAdminBearerToken();
+          }
+          return {
+            success: false,
+            error: rpcRes?.error || 'Failed to delete order.',
+          };
+        }
+        return { success: true };
+      } catch (rpcErr: any) {
+        const rpcMissing =
+          rpcErr?.code === 'PGRST202' ||
+          String(rpcErr?.message || '')
+            .toLowerCase()
+            .includes('admin_delete_order_with_token');
+        if (!rpcMissing) {
+          throw rpcErr;
+        }
+      }
+
+      // Fallback when migration 007 hasn't been re-run yet
+      await directSupabaseRest(`/order_items?order_id=eq.${encodeURIComponent(cleanId)}`, {
+        method: 'DELETE',
+        prefer: 'return=minimal',
+        adminSessionToken: token,
+      }).catch(() => {});
+
+      const deletedRows = await directSupabaseRest<any[]>(
+        `/orders?id=eq.${encodeURIComponent(cleanId)}`,
+        {
+          method: 'DELETE',
+          prefer: 'return=representation',
+          adminSessionToken: token,
+        }
+      );
+
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        return {
+          success: false,
+          error:
+            'Order deletion was blocked by RLS or your administrator session expired. Run migration 007 in Supabase SQL Editor and sign in again.',
+        };
+      }
+
+      return { success: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Failed to delete order.',
+      };
+    }
   },
 
   async adminUploadImageAsync(

@@ -212,6 +212,50 @@ $$;
 revoke all on function public.admin_clear_demo_orders_with_token(text) from public;
 grant execute on function public.admin_clear_demo_orders_with_token(text) to anon, authenticated, service_role;
 
+create or replace function public.admin_delete_order_with_token(
+  p_token text,
+  p_order_id text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_auth text;
+  v_clean_id text := trim(coalesce(p_order_id, ''));
+  v_count integer := 0;
+begin
+  v_auth := public._verify_admin_token(p_token);
+  if v_auth <> 'OK' then
+    return jsonb_build_object(
+      'success', false,
+      'code', v_auth,
+      'error', 'Your administrator session expired or is invalid. Please sign in again.'
+    );
+  end if;
+
+  if v_clean_id = '' then
+    return jsonb_build_object('success', false, 'code', 'INVALID_ID', 'error', 'Order ID is required.');
+  end if;
+
+  delete from public.order_items where order_id::text = v_clean_id;
+  delete from public.orders where id::text = v_clean_id;
+  get diagnostics v_count = row_count;
+
+  if v_count = 0 then
+    return jsonb_build_object('success', false, 'code', 'NOT_FOUND', 'error', 'Order not found.');
+  end if;
+
+  return jsonb_build_object('success', true, 'deletedCount', v_count);
+exception
+  when others then
+    return jsonb_build_object('success', false, 'code', coalesce(sqlstate, 'DB_ERROR'), 'error', sqlerrm);
+end;
+$$;
+
+revoke all on function public.admin_delete_order_with_token(text, text) from public;
+grant execute on function public.admin_delete_order_with_token(text, text) to anon, authenticated, service_role;
+
 -- ----------------------------------------------------------------------------
 -- 4. ADMIN PRODUCT & CATEGORY CRUD RPCs (Schema-agnostic PK support)
 -- ----------------------------------------------------------------------------

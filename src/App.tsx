@@ -17,6 +17,7 @@ import type {
   WebsiteSettings,
   CartItem,
   Order,
+  OrderStatus,
 } from './types';
 import { StoreService, INITIAL_EMPTY_SETTINGS, HERO_IMAGE, sanitizeHref } from './services/storeService';
 import {
@@ -38,6 +39,7 @@ interface RecentOrderSummary {
   orderNumber: string;
   total: number;
   itemCount: number;
+  status?: OrderStatus;
   createdAt: string;
 }
 
@@ -372,11 +374,33 @@ export default function App() {
     setLookupResult(null);
     setLookupLoading(true);
     try {
-      const order = await StoreService.lookupOrderAsync(clean);
-      if (!order) {
+      const res = await StoreService.lookupOrderDetailedAsync(clean);
+      if (res.error) {
+        setLookupError('Unable to check order status right now. Please try again.');
+      } else if (!res.order) {
         setLookupError('No order found matching that order reference.');
+        setRecentOrders((prev) =>
+          prev.filter((o) => o.orderNumber.toUpperCase() !== clean.toUpperCase())
+        );
       } else {
+        const order = res.order;
         setLookupResult(order);
+        const itemCount = Array.isArray(order.items)
+          ? order.items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0)
+          : 1;
+        setRecentOrders((prev) =>
+          prev.map((o) =>
+            o.orderNumber.toUpperCase() === order.orderNumber.toUpperCase()
+              ? {
+                  ...o,
+                  total: Number(order.total ?? o.total),
+                  itemCount,
+                  status: order.status,
+                  createdAt: order.createdAt || o.createdAt,
+                }
+              : o
+          )
+        );
       }
     } catch {
       setLookupError('Unable to check order status right now. Please try again.');
@@ -405,6 +429,69 @@ export default function App() {
       // ignore if unauthenticated or unavailable
     }
   }, []);
+
+  const syncTrackedOrders = useCallback(async () => {
+    await refreshCustomerOrdersAndProfile();
+
+    const currentRecent: RecentOrderSummary[] = (() => {
+      try {
+        const raw = localStorage.getItem(RECENT_ORDERS_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    })();
+    if (currentRecent.length === 0) return;
+
+    const results = await Promise.all(
+      currentRecent.map(async (ord) => {
+        const res = await StoreService.lookupOrderDetailedAsync(ord.orderNumber);
+        return { prev: ord, res };
+      })
+    );
+
+    setRecentOrders((prev) => {
+      const resultMap = new Map(results.map((r) => [r.prev.orderNumber, r.res]));
+      const next: RecentOrderSummary[] = [];
+      for (const item of prev) {
+        const checked = resultMap.get(item.orderNumber);
+        if (!checked) {
+          next.push(item);
+          continue;
+        }
+        // Only remove from recentOrders if Supabase authoritatively returned null without error (e.g. deleted by admin)
+        if (!checked.error && !checked.order) {
+          continue;
+        }
+        if (checked.order) {
+          const itemCount = Array.isArray(checked.order.items)
+            ? checked.order.items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0)
+            : item.itemCount;
+          next.push({
+            orderNumber: checked.order.orderNumber,
+            total: Number(checked.order.total ?? item.total),
+            itemCount,
+            status: checked.order.status,
+            createdAt: checked.order.createdAt || item.createdAt,
+          });
+        } else {
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  }, [refreshCustomerOrdersAndProfile]);
+
+  useEffect(() => {
+    syncTrackedOrders();
+  }, [syncTrackedOrders]);
+
+  useEffect(() => {
+    if (cartDrawerOpen) {
+      syncTrackedOrders();
+    }
+  }, [cartDrawerOpen, syncTrackedOrders]);
 
   useEffect(() => {
     if (orderLookupOpen && orderModalTab === 'account') {
@@ -499,6 +586,54 @@ export default function App() {
     return sum + (prod ? prod.price * item.quantity : 0);
   }, 0);
 
+  const trackedOrders = useMemo(() => {
+    const byNumber = new Map<
+      string,
+      {
+        orderNumber: string;
+        total: number;
+        itemCount: number;
+        status: OrderStatus;
+        createdAt: string;
+      }
+    >();
+
+    for (const ord of recentOrders) {
+      if (!ord?.orderNumber) continue;
+      byNumber.set(ord.orderNumber, {
+        orderNumber: ord.orderNumber,
+        total: Number(ord.total || 0),
+        itemCount: Number(ord.itemCount || 1),
+        status: ord.status || 'Pending',
+        createdAt: ord.createdAt || new Date().toISOString(),
+      });
+    }
+
+    for (const ord of customerOrders) {
+      if (!ord?.orderNumber) continue;
+      const itemCount = Array.isArray(ord.items)
+        ? ord.items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0)
+        : 1;
+      byNumber.set(ord.orderNumber, {
+        orderNumber: ord.orderNumber,
+        total: Number(ord.total || 0),
+        itemCount,
+        status: ord.status || 'Pending',
+        createdAt: ord.createdAt || new Date().toISOString(),
+      });
+    }
+
+    return Array.from(byNumber.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [recentOrders, customerOrders]);
+
+  const activeOrders = useMemo(
+    () => trackedOrders.filter((o) => o.status !== 'Delivered' && o.status !== 'Cancelled'),
+    [trackedOrders]
+  );
+  const activeOrdersCount = activeOrders.length;
+
   // VIEW: ADMIN CONSOLE
   if (viewMode === 'admin') {
     return (
@@ -545,12 +680,14 @@ export default function App() {
                 orderNumber: placedOrder.orderNumber,
                 total: Number(placedOrder.total || 0),
                 itemCount,
+                status: placedOrder.status || 'Pending',
                 createdAt: placedOrder.createdAt || new Date().toISOString(),
               },
               ...prev.filter((o) => o.orderNumber !== placedOrder.orderNumber),
             ];
-            return next.slice(0, 5);
+            return next.slice(0, 10);
           });
+          refreshCustomerOrdersAndProfile();
           refreshStore();
         }}
       />
@@ -642,12 +779,21 @@ export default function App() {
             <button
               type="button"
               onClick={() => setCartDrawerOpen(true)}
-              aria-label={`Shopping bag with ${totalCartCount} items`}
+              aria-label={`Shopping bag with ${totalCartCount} items${
+                activeOrdersCount > 0
+                  ? ` and ${activeOrdersCount} active order${activeOrdersCount === 1 ? '' : 's'}`
+                  : ''
+              }`}
               className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-stone-900 text-white hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="w-3.5 h-3.5" />
               <span>Bag</span>
               <span className="font-mono-tabular">({totalCartCount})</span>
+              {activeOrdersCount > 0 && (
+                <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular bg-amber-400 text-stone-950 font-bold">
+                  {activeOrdersCount} {activeOrdersCount === 1 ? 'Order' : 'Orders'}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -1161,11 +1307,16 @@ export default function App() {
           <div className="w-full max-w-md bg-white h-full flex flex-col justify-between p-6 overflow-y-auto">
             <div className="space-y-6">
               <div className="flex items-center justify-between border-b border-stone-200 pb-4">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <ShoppingBag className="w-4 h-4 text-stone-900" />
                   <h2 className="text-lg font-serif-display font-semibold text-stone-900">
                     Shopping Bag ({totalCartCount})
                   </h2>
+                  {activeOrdersCount > 0 && (
+                    <span className="px-2 py-0.5 text-[11px] font-mono-tabular font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                      {activeOrdersCount} Active {activeOrdersCount === 1 ? 'Order' : 'Orders'}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1178,8 +1329,12 @@ export default function App() {
               </div>
 
               {cart.length === 0 ? (
-                <div className="py-12 text-center space-y-4">
-                  <p className="text-sm text-stone-500">Your bag is currently empty.</p>
+                <div className="py-8 text-center space-y-4">
+                  <p className="text-sm text-stone-500">
+                    {activeOrdersCount > 0
+                      ? `Your bag has 0 new items · You have ${activeOrdersCount} active ${activeOrdersCount === 1 ? 'order' : 'orders'}.`
+                      : 'Your bag is currently empty.'}
+                  </p>
                   <button
                     type="button"
                     onClick={() => setCartDrawerOpen(false)}
@@ -1187,43 +1342,6 @@ export default function App() {
                   >
                     Browse Collection
                   </button>
-                  {recentOrders.length > 0 && (
-                    <div className="pt-6 mt-6 border-t border-stone-200 text-left space-y-2.5">
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
-                        Recently Placed Orders
-                      </p>
-                      <div className="space-y-2">
-                        {recentOrders.map((ord) => (
-                          <div
-                            key={ord.orderNumber}
-                            className="p-3 bg-stone-50 border border-stone-200 flex items-center justify-between gap-3 text-xs"
-                          >
-                            <div>
-                              <p className="font-mono-tabular font-bold text-stone-900">
-                                {ord.orderNumber}
-                              </p>
-                              <p className="text-[11px] text-stone-500">
-                                {ord.itemCount} item(s) · {settings.currencySymbol}
-                                {ord.total.toFixed(2)}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCartDrawerOpen(false);
-                                setOrderModalTab('lookup');
-                                setOrderLookupOpen(true);
-                                runOrderLookup(ord.orderNumber);
-                              }}
-                              className="px-3 py-1.5 bg-stone-900 text-white text-[11px] font-semibold hover:bg-stone-800 whitespace-nowrap shrink-0"
-                            >
-                              Track Order
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-stone-200">
@@ -1290,6 +1408,65 @@ export default function App() {
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {trackedOrders.length > 0 && (
+                <div className="pt-5 border-t border-stone-200 text-left space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                      {activeOrdersCount > 0
+                        ? `Active & Recent Orders (${activeOrdersCount} active)`
+                        : `Recent Orders (${trackedOrders.length})`}
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {trackedOrders.map((ord) => {
+                      const isDone = ord.status === 'Delivered' || ord.status === 'Cancelled';
+                      return (
+                        <div
+                          key={ord.orderNumber}
+                          className="p-3 bg-stone-50 border border-stone-200 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="font-mono-tabular font-bold text-stone-900">
+                                {ord.orderNumber}
+                              </p>
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-semibold border ${
+                                  ord.status === 'Cancelled'
+                                    ? 'bg-red-50 text-red-700 border-red-200'
+                                    : ord.status === 'Delivered'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-amber-50 text-amber-900 border-amber-200'
+                                }`}
+                              >
+                                {ord.status}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-stone-500 mt-0.5">
+                              {ord.itemCount} item(s) · {settings.currencySymbol}
+                              {ord.total.toFixed(2)}
+                              {!isDone ? ' · Active' : ''}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCartDrawerOpen(false);
+                              setOrderModalTab('lookup');
+                              setOrderLookupOpen(true);
+                              runOrderLookup(ord.orderNumber);
+                            }}
+                            className="px-3 py-1.5 bg-stone-900 text-white text-[11px] font-semibold hover:bg-stone-800 whitespace-nowrap shrink-0"
+                          >
+                            Track Order
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1392,13 +1569,13 @@ export default function App() {
                   </button>
                 </form>
 
-                {recentOrders.length > 0 && !lookupResult && (
+                {trackedOrders.length > 0 && !lookupResult && (
                   <div className="space-y-1.5">
                     <span className="text-[11px] text-stone-500 block">
-                      Recent order references on this device:
+                      Recent order references:
                     </span>
                     <div className="flex flex-wrap gap-1.5">
-                      {recentOrders.map((ord) => (
+                      {trackedOrders.map((ord) => (
                         <button
                           key={ord.orderNumber}
                           type="button"
